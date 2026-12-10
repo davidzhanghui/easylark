@@ -29,7 +29,7 @@
 正在导出备份…	Exporting backup…
 恢复	Restore
 正在校验备份…	Verifying backup…
-备份已就绪：请退出并重新打开石渠完成恢复（当前数据会保留在 recovery/ 目录）	Backup is ready: quit and reopen Stonebrook to finish restoring (current data is kept in recovery/)
+备份已就绪：请退出并重新打开轻雀完成恢复（当前数据会保留在 recovery/ 目录）	Backup is ready: quit and reopen EasyLark to finish restoring (current data is kept in recovery/)
 导入	Import
 导入的文档	Imported document
 搜索文档标题或正文…	Search titles and text…
@@ -43,7 +43,7 @@
 永久删除	Delete permanently
 已永久删除	Deleted permanently
 切换深浅色 ⇧⌘D（右键跟随系统）	Toggle dark mode ⇧⌘D (right-click to follow the system)
-关于石渠	About Stonebrook
+关于轻雀	About EasyLark
 阅读模式	Reading mode
 已保存到本地	Saved locally
 保存中…	Saving…
@@ -88,8 +88,8 @@
 ↵ 打开	↵ Open
 ↑↓ 选择	↑↓ Select
 esc 关闭	esc Close
-石渠	Stonebrook
-藏书于石，引水成渠	Keep your writing in stone; let it flow like a brook
+轻雀	EasyLark
+轻盈书写，灵雀成篇	Write light, let ideas take flight
 纯本地存储，无账号、无云端、无追踪	Local-only storage: no account, no cloud, no tracking
 Rust + GPUI，Metal 直接绘制，百万字不卡顿	Rust + GPUI drawn with Metal — smooth even at a million characters
 块编辑器：表格、分栏、代码、高亮块、待办	Block editor: tables, columns, code, callouts, to-dos
@@ -131,7 +131,7 @@ Rust + GPUI，Metal 直接绘制，百万字不卡顿	Rust + GPUI drawn with Met
 显示在评论和文档标题下方	Shown on comments and under the document title
 隐私	Privacy
 允许联网	Allow network access
-用于网页卡片抓取标题和封面、检查应用更新；关闭后石渠完全离线	Used to fetch titles and covers for link cards and to check for updates; turn off to stay fully offline
+用于网页卡片抓取标题和封面、检查应用更新；关闭后轻雀完全离线	Used to fetch titles and covers for link cards and to check for updates; turn off to stay fully offline
 开启	On
 写作统计	Writing stats
 数据	Data
@@ -347,7 +347,7 @@ HTML 块	HTML block
 空分栏	Empty column
 目录	Contents
 文档中还没有标题	No headings in this document yet
-不支持的块类型（由更新版本的石渠创建），内容已原样保留	Unsupported block (created by a newer Stonebrook); its content is kept as is
+不支持的块类型（由更新版本的轻雀创建），内容已原样保留	Unsupported block (created by a newer EasyLark); its content is kept as is
 在下方输入 LaTeX 公式，例如 E = mc^2	Type a LaTeX formula below, e.g. E = mc^2
 公式渲染中…	Rendering formula…
 LaTeX · 支持 KaTeX 全部语法	LaTeX · full KaTeX syntax
@@ -505,7 +505,7 @@ LaTeX · 支持 KaTeX 全部语法	LaTeX · full KaTeX syntax
 取消自动换行	Unwrap lines
 搜索语言	Search languages
 没有匹配的语言	No matching language
-新版本的石渠可以安装了	A new version of Stonebrook is ready to install
+新版本的轻雀可以安装了	A new version of EasyLark is ready to install
 查看本次更新内容	View what's new
 查看发布说明	Release notes
 以后自动下载并安装更新	Automatically download and install updates in the future

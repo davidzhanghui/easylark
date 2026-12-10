@@ -329,7 +329,7 @@ fn css_color(c: Hsla) -> String {
 pub fn template(name: &str) -> String {
     let block = |mut t: Theme| slots(&mut t).into_iter().map(|(k, c)| format!("  {k}: {};\n", css_color(*c))).collect::<String>();
     format!(
-        "/* 石渠配色主题。保存后自动生效；写错的值会在 设置 › 外观 里列为「未生效」。\n   :root 里的变量明暗都生效，.light / .dark 里的只在对应模式生效。\n   颜色可写 #rgb #rrggbb #rrggbbaa rgb() rgba() hsl() hsla()，也可以用 var(--自定义变量)。 */\n\n:root {{\n  --theme-name: \"{name}\";\n}}\n\n.light {{\n{}}}\n\n.dark {{\n{}}}\n",
+        "/* 轻雀配色主题。保存后自动生效；写错的值会在 设置 › 外观 里列为「未生效」。\n   :root 里的变量明暗都生效，.light / .dark 里的只在对应模式生效。\n   颜色可写 #rgb #rrggbb #rrggbbaa rgb() rgba() hsl() hsla()，也可以用 var(--自定义变量)。 */\n\n:root {{\n  --theme-name: \"{name}\";\n}}\n\n.light {{\n{}}}\n\n.dark {{\n{}}}\n",
         block(Theme::light()),
         block(Theme::dark())
     )

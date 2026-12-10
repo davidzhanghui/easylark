@@ -22,11 +22,12 @@ use std::time::{Duration, Instant};
 pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 用户可见的品牌名。
-pub const APP_NAME: &str = "石渠";
-pub const APP_NAME_EN: &str = "Stonebrook";
-/// 数据目录名与数据库文件名。
+pub const APP_NAME: &str = "轻雀";
+pub const APP_NAME_EN: &str = "EasyLark";
+/// 数据目录名与数据库文件名（保留 Stonebrook 目录确保老用户数据无缝继承）。
 pub const DATA_DIR_NAME: &str = "Stonebrook";
 pub const DB_FILE: &str = "stonebrook.db";
+pub const EASYLARK_DATA_DIR_ENV: &str = "EASYLARK_DATA_DIR";
 pub const DATA_DIR_ENV: &str = "STONEBROOK_DATA_DIR";
 
 /// 测试里改 `STONEBROOK_DATA_DIR`（进程级环境变量）前先拿这把锁，避免并行的测试互相覆盖。
@@ -144,9 +145,9 @@ pub fn new_uuid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// 数据目录：默认 ~/Stonebrook，可用 STONEBROOK_DATA_DIR 覆盖。
+/// 数据目录：默认 ~/Stonebrook，优先读 EASYLARK_DATA_DIR，兼容 STONEBROOK_DATA_DIR。
 pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os(DATA_DIR_ENV) {
+    if let Some(dir) = std::env::var_os(EASYLARK_DATA_DIR_ENV).or_else(|| std::env::var_os(DATA_DIR_ENV)) {
         return PathBuf::from(dir);
     }
     dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(DATA_DIR_NAME)
@@ -228,7 +229,7 @@ pub fn schema_version() -> usize {
 fn migrate(conn: &mut Connection, data_dir: Option<&Path>) -> Result<()> {
     let ver: usize = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as usize;
     if ver > MIGRATIONS.len() {
-        anyhow::bail!("数据库来自更新版本的石渠（库版本 {ver}，当前应用支持到 {}），请先升级应用", MIGRATIONS.len());
+        anyhow::bail!("数据库来自更新版本的轻雀（库版本 {ver}，当前应用支持到 {}），请先升级应用", MIGRATIONS.len());
     }
     if ver == MIGRATIONS.len() {
         return Ok(());

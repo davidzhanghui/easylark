@@ -1,4 +1,4 @@
-//! 石渠 Stonebrook —— 纯本地的块级文档编辑器（Rust + GPUI）。
+//! 轻雀 EasyLark —— 纯本地的块级文档编辑器（Rust + GPUI）。
 
 mod assets;
 #[cfg(feature = "dev")]
@@ -344,7 +344,7 @@ fn main() {
             if let Some(Err(r)) = &restore {
                 msg.push_str(&format!("\n\n{r}"));
             }
-            sysui::fatal_dialog("石渠无法打开数据库", &msg, &store::data_dir());
+            sysui::fatal_dialog("轻雀无法打开数据库", &msg, &store::data_dir());
             std::process::exit(1);
         }
     };

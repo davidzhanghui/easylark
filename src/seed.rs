@@ -4,15 +4,15 @@ use crate::convert::md_to_blocks;
 use crate::model::{Block, BlockKind, DocContent, Marks, RichText};
 
 const WELCOME_MD: &str = r#"
-## 藏书于石，引水成渠
+## 轻盈书写，灵雀成篇
 
-**石渠**是一款纯本地的块级文档编辑器：Rust 编写，GPUI 驱动，Metal 直接绘制。没有账号、没有云端，你的每一个字都只存在这台 Mac 上（只有「网页卡片」会按需联网，可在设置里一键关闭）。
+**轻雀（EasyLark）** 是一款纯本地的块级文档编辑器：Rust 编写，GPUI 驱动，Metal 直接绘制。没有账号、没有云端，你的每一个字都只存在这台 Mac 上（只有「网页卡片」会按需联网，可在设置里一键关闭）。
 
 > 💡 试试在空行输入 `/`，或者直接用 Markdown 语法写作——`# 空格` 变标题，`- 空格` 变列表，`**粗体**` 自动加粗。
 
 ## 快速上手
 
-- [x] 打开石渠
+- [x] 打开轻雀
 - [ ] 在空行输入 `/` 唤起插入菜单
 - [ ] 选中一段文字，试试浮动工具栏里的颜色
 - [ ] 从网页复制一段带格式的内容，`⌘V` 粘贴，格式原样还原
@@ -113,7 +113,7 @@ pub fn welcome() -> DocContent {
     let at = blocks.iter().position(|b| matches!(b.kind, BlockKind::Code { .. })).unwrap_or(blocks.len());
     blocks.insert(at, Block::new(BlockKind::Text, colorful));
     blocks.insert(at + 1, cols);
-    blocks.insert(0, Block::new(BlockKind::Title, RichText::plain("欢迎使用石渠 ✍️")));
+    blocks.insert(0, Block::new(BlockKind::Title, RichText::plain("欢迎使用轻雀 ✍️")));
     DocContent::from_blocks(blocks)
 }
 

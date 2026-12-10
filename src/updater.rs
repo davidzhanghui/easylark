@@ -5,7 +5,7 @@
 //!   失败按 1/2/4/6 小时退避（`kv: update_failures` / `kv: update_retry_at`），运行期间定时重试；
 //!   可在设置里关闭（`kv: auto_update`），也可跳过某个版本（`kv: skipped_version`）。
 //! - 下载好的包记录在 `kv: pending_update`，重启后仍能接着安装；启动时清理不再需要的暂存版本。
-//! - 发布产物由 `.github/workflows/release.yml` 生成：`Stonebrook-<版本>-<arm64|x86_64>.app.zip`、`SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`。
+//! - 发布产物由 `.github/workflows/release.yml` 生成：`EasyLark-<版本>-<arm64|x86_64>.app.zip`、`SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`。
 //!   客户端先用内置 Ed25519 公钥验签 `SHA256SUMS.txt.sig`，再校验安装包 SHA-256；任一环节缺失或不匹配即拒绝安装。
 //! - 只有从 `.app` 包启动时才能自动安装（`cargo run` 开发模式下只能下载，然后在访达里手动替换）。
 //! - 替换前旧版本移到 `<数据目录>/updates/previous.app`，新版本装不上时脚本会把旧版本放回去。
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
-pub const REPO: &str = "davidzhanghui/stone-brook";
+pub const REPO: &str = "davidzhanghui/easylark";
 const CHECK_INTERVAL_MS: i64 = 6 * 3600 * 1000;
 const RETRY_BASE_MS: i64 = 3600 * 1000;
 const RETRY_MAX_MS: i64 = 6 * 3600 * 1000;
@@ -657,7 +657,7 @@ mod tests {
     fn rejects_bad_version_tags() {
         let v = serde_json::json!({
             "tag_name": "v../9.0.0", "body": "", "html_url": "https://x/r",
-            "assets": [{"name": "Stonebrook-9.0.0-arm64.app.zip", "browser_download_url": "https://x/a.zip"}]
+            "assets": [{"name": "EasyLark-9.0.0-arm64.app.zip", "browser_download_url": "https://x/a.zip"}]
         });
         assert!(parse_release(&v).is_err());
     }
@@ -681,13 +681,13 @@ mod tests {
             version: "2.6.0".into(),
             notes: "说明".into(),
             page: "https://x/r".into(),
-            zip_name: "Stonebrook-2.6.0-arm64.app.zip".into(),
+            zip_name: "EasyLark-2.6.0-arm64.app.zip".into(),
             zip_url: "https://x/a.zip".into(),
             sums_url: Some("https://x/s.txt".into()),
             sig_url: Some("https://x/s.txt.sig".into()),
             size: 12345,
         };
-        let app = PathBuf::from("/Users/me/Stonebrook/updates/2.6.0/app/石渠.app");
+        let app = PathBuf::from("/Users/me/Stonebrook/updates/2.6.0/app/轻雀.app");
         let raw = serde_json::to_string(&(rel.clone(), app.clone())).unwrap();
         let back: (Release, PathBuf) = serde_json::from_str(&raw).unwrap();
         assert_eq!(back, (rel, app));
@@ -726,8 +726,8 @@ mod tests {
         let v = serde_json::json!({
             "tag_name": "v9.0.0", "body": "说明", "html_url": "https://x/r",
             "assets": [
-                {"name": "Stonebrook-9.0.0-arm64.app.zip", "browser_download_url": "https://x/a.zip", "size": 12345},
-                {"name": "Stonebrook-9.0.0-x86_64.app.zip", "browser_download_url": "https://x/i.zip"},
+                {"name": "EasyLark-9.0.0-arm64.app.zip", "browser_download_url": "https://x/a.zip", "size": 12345},
+                {"name": "EasyLark-9.0.0-x86_64.app.zip", "browser_download_url": "https://x/i.zip"},
                 {"name": "SHA256SUMS.txt", "browser_download_url": "https://x/s.txt"},
                 {"name": "SHA256SUMS.txt.sig", "browser_download_url": "https://x/s.txt.sig"}
             ]
@@ -738,8 +738,8 @@ mod tests {
         assert_eq!(r.sums_url.as_deref(), Some("https://x/s.txt"));
         assert_eq!(r.sig_url.as_deref(), Some("https://x/s.txt.sig"));
         assert_eq!(r.size, if cfg!(target_arch = "aarch64") { 12345 } else { 0 });
-        let sums = "abc123  Stonebrook-9.0.0-arm64.app.zip\nDEF456  Stonebrook-9.0.0-x86_64.app.zip\n";
-        assert_eq!(expected_sum(sums, "Stonebrook-9.0.0-x86_64.app.zip").as_deref(), Some("def456"));
+        let sums = "abc123  EasyLark-9.0.0-arm64.app.zip\nDEF456  EasyLark-9.0.0-x86_64.app.zip\n";
+        assert_eq!(expected_sum(sums, "EasyLark-9.0.0-x86_64.app.zip").as_deref(), Some("def456"));
         assert_eq!(expected_sum(sums, "nope.zip"), None);
     }
 
@@ -758,7 +758,7 @@ mod tests {
         std::env::set_var(crate::store::DATA_DIR_ENV, &root);
         let store = crate::store::Store::open().unwrap();
         let staged = updates_dir().join("9.9.9");
-        let app = staged.join("app/石渠.app");
+        let app = staged.join("app/轻雀.app");
         std::fs::create_dir_all(app.join("Contents")).unwrap();
         std::fs::write(
             app.join("Contents/Info.plist"),
@@ -769,7 +769,7 @@ mod tests {
             version: "9.9.9".into(),
             notes: "notes".into(),
             page: "https://example.com".into(),
-            zip_name: "Stonebrook-9.9.9-arm64.app.zip".into(),
+            zip_name: "EasyLark-9.9.9-arm64.app.zip".into(),
             zip_url: "https://example.com/a.zip".into(),
             sums_url: None,
             sig_url: None,

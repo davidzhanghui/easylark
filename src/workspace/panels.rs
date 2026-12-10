@@ -36,7 +36,7 @@ const COMMANDS: &[(&str, &str, &str, CmdFn)] = &[
     ("性能面板", "⌥⌘P", "perf xingneng", |_, w, cx| w.dispatch_action(Box::new(TogglePerf), cx)),
     ("打开欢迎文档", "", "welcome huanying", |_, w, cx| w.dispatch_action(Box::new(OpenWelcome), cx)),
     ("把当前文档移到回收站", "", "trash delete shanchu huishouzhan", |_, w, cx| w.dispatch_action(Box::new(TrashDoc), cx)),
-    ("关于石渠", "", "about guanyu", |_, w, cx| w.dispatch_action(Box::new(About), cx)),
+    ("关于轻雀", "", "about guanyu qingque", |_, w, cx| w.dispatch_action(Box::new(About), cx)),
 ];
 
 /// 命令面板里显示的按键：命令对应的动作被用户改过键时显示新按键。
@@ -205,7 +205,7 @@ impl Workspace {
     fn arm_update_on_quit(&mut self, version: String, cx: &mut Context<Self>) {
         crate::updater::arm_install_on_quit(true);
         self.update_dialog_open = false;
-        self.show_toast_for(format!("已安排在退出石渠时安装 v{version}"), 4500, cx);
+        self.show_toast_for(format!("已安排在退出轻雀时安装 v{version}"), 4500, cx);
         cx.notify();
     }
 
@@ -283,14 +283,14 @@ impl Workspace {
                                             .text_size(px(16.))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(t.text)
-                                            .child(crate::i18n::tr("新版本的石渠可以安装了")),
+                                            .child(crate::i18n::tr("新版本的轻雀可以安装了")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(13.))
                                             .line_height(px(20.))
                                             .text_color(t.text_secondary)
-                                            .child(format!("石渠 {version} 已下载完毕并可以使用（当前 {cur}）。要立刻安装并重启石渠吗？")),
+                                            .child(format!("轻雀 {version} 已下载完毕并可以使用（当前 {cur}）。要立刻安装并重启轻雀吗？")),
                                     ),
                             )
                             .child(
@@ -1223,7 +1223,7 @@ impl Workspace {
                             .flex()
                             .flex_col()
                             .child(
-                                card_row("允许联网", "用于网页卡片抓取标题和封面、检查应用更新；关闭后石渠完全离线", false).child(
+                                card_row("允许联网", "用于网页卡片抓取标题和封面、检查应用更新；关闭后轻雀完全离线", false).child(
                                     seg_group()
                                         .child(seg("net-on", "开启", net).on_click(cx.listener(|this, _, _, cx| {
                                             crate::settings::set_network(&this.store, true);

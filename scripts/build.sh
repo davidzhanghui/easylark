@@ -1,14 +1,14 @@
 #!/bin/bash
-# 石渠一键构建：环境检查 → 格式 / lint 检查 → 单元测试 → release 编译 → 组装 .app（代码签名）→ 制作 DMG。
+# 轻雀 EasyLark 一键构建：环境检查 → 格式 / lint 检查 → 单元测试 → release 编译 → 组装 .app（代码签名）→ 制作 DMG。
 #
 # 用法：scripts/build.sh [选项]
 #   --fast        跳过格式、clippy 与单元测试，只编译打包
 #   --dev         正式包里也带上开发功能（脚本测试 STONEBROOK_SCRIPT、压测菜单）
-#   --no-dmg      只生成 dist/石渠.app，不做 DMG
-#   --run         打包完成后启动（已在运行的石渠会先退出）
+#   --no-dmg      只生成 dist/轻雀.app，不做 DMG
+#   --run         打包完成后启动（已在运行的轻雀会先退出）
 #   -h, --help    显示本帮助
 #
-# 产物：dist/石渠.app、dist/石渠-<版本>.dmg
+# 产物：dist/轻雀.app、dist/轻雀-<版本>.dmg
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,7 +30,7 @@ START=$(date +%s)
 
 # ───────────── 环境检查 ─────────────
 step "检查构建环境"
-[ "$(uname -s)" = "Darwin" ] || fail "石渠只支持 macOS（依赖 AppKit / WKWebView / AVFoundation）"
+[ "$(uname -s)" = "Darwin" ] || fail "轻雀只支持 macOS（依赖 AppKit / WKWebView / AVFoundation）"
 command -v cargo >/dev/null || fail "没有找到 cargo，请先安装 Rust：https://rustup.rs"
 xcode-select -p >/dev/null 2>&1 || fail "没有 Xcode 命令行工具，请先执行：xcode-select --install"
 RUST_VER=$(rustc --version | awk '{print $2}')
@@ -38,7 +38,7 @@ printf '  macOS %s · rustc %s · %s\n' "$(sw_vers -productVersion)" "$RUST_VER"
 case "$RUST_VER" in 1.[0-7]?.* | 1.8[0-4].*) fail "需要 Rust 1.85 以上（当前 $RUST_VER），请执行 rustup update" ;; esac
 
 VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-APP="dist/石渠.app"
+APP="dist/轻雀.app"
 FEATURES=(--no-default-features)
 [ "$DEV" = 1 ] && FEATURES=()
 
@@ -74,8 +74,8 @@ cat >"$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>石渠</string>
-  <key>CFBundleDisplayName</key><string>石渠</string>
+  <key>CFBundleName</key><string>轻雀</string>
+  <key>CFBundleDisplayName</key><string>轻雀</string>
   <key>CFBundleIdentifier</key><string>app.stonebrook</string>
   <key>CFBundleExecutable</key><string>Stonebrook</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
@@ -87,7 +87,7 @@ cat >"$APP/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
-  <key>NSHumanReadableCopyright</key><string>石渠 Stonebrook · 藏书于石，引水成渠</string>
+  <key>NSHumanReadableCopyright</key><string>轻雀 EasyLark · 轻盈书写，灵雀成篇</string>
 </dict>
 </plist>
 PLIST
@@ -120,23 +120,23 @@ fi
 # ───────────── DMG ─────────────
 if [ "$DMG" = 1 ]; then
   step "制作 DMG"
-  DMG_PATH="dist/石渠-${VERSION}.dmg"
+  DMG_PATH="dist/轻雀-${VERSION}.dmg"
   STAGE=$(mktemp -d)
   trap 'rm -rf "$STAGE"' EXIT
   cp -R "$APP" "$STAGE/"
   ln -s /Applications "$STAGE/Applications"
   rm -f "$DMG_PATH"
-  hdiutil create -volname "石渠" -srcfolder "$STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  hdiutil create -volname "轻雀" -srcfolder "$STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
 fi
 
 step "完成（用时 $(($(date +%s) - START)) 秒）"
 du -sh "$APP" 2>/dev/null | sed 's/^/  /'
-[ "$DMG" = 1 ] && du -sh "dist/石渠-${VERSION}.dmg" 2>/dev/null | sed 's/^/  /'
+[ "$DMG" = 1 ] && du -sh "dist/轻雀-${VERSION}.dmg" 2>/dev/null | sed 's/^/  /'
 
 # ───────────── 启动 ─────────────
 if [ "$RUN" = 1 ]; then
   if pgrep -x Stonebrook >/dev/null; then
-    echo "  石渠正在运行，先退出旧进程"
+    echo "  轻雀正在运行，先退出旧进程"
     osascript -e 'quit app id "app.stonebrook"' >/dev/null 2>&1 || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x Stonebrook >/dev/null || break; sleep 0.5; done
     pkill -x Stonebrook 2>/dev/null || true

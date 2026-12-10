@@ -155,7 +155,7 @@ impl Editor {
                 .bg(t.hover)
                 .text_size(px(13.))
                 .text_color(t.text_muted)
-                .child(crate::i18n::tr("不支持的块类型（由更新版本的石渠创建），内容已原样保留"))
+                .child(crate::i18n::tr("不支持的块类型（由更新版本的轻雀创建），内容已原样保留"))
                 .child(self.void_marker(ix))
                 .on_mouse_down(MouseButton::Left, select_on_click)
                 .into_any_element(),

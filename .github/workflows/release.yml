@@ -92,16 +92,16 @@ jobs:
           REQUIRE_CODESIGN: "1"
         run: |
           scripts/build.sh --fast
-          codesign -dv --verbose=2 "dist/石渠.app" 2>&1
-          codesign -d -r - "dist/石渠.app" 2>&1
+          codesign -dv --verbose=2 "dist/轻雀.app" 2>&1
+          codesign -d -r - "dist/轻雀.app" 2>&1
 
       - name: Rename artifacts
         id: pkg
         run: |
           VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           mkdir -p out
-          cp "dist/石渠-${VERSION}.dmg" "out/Stonebrook-${VERSION}-${{ matrix.arch }}.dmg"
-          ditto -c -k --keepParent "dist/石渠.app" "out/Stonebrook-${VERSION}-${{ matrix.arch }}.app.zip"
+          cp "dist/轻雀-${VERSION}.dmg" "out/EasyLark-${VERSION}-${{ matrix.arch }}.dmg"
+          ditto -c -k --keepParent "dist/轻雀.app" "out/EasyLark-${VERSION}-${{ matrix.arch }}.app.zip"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Clean up signing keychain
@@ -114,7 +114,7 @@ jobs:
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: stonebrook-${{ matrix.arch }}
+          name: easylark-${{ matrix.arch }}
           path: out/*
 
   release:

@@ -1240,7 +1240,7 @@ impl Workspace {
     fn export_backup(&mut self, _: &ExportBackup, _: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, cx| e.save_now(cx));
         crate::objects::flush_dirty(true);
-        let name = format!("石渠备份-{}.zip", chrono::Local::now().format("%Y-%m-%d-%H%M"));
+        let name = format!("轻雀备份-{}.zip", chrono::Local::now().format("%Y-%m-%d-%H%M"));
         let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
         let store = self.store.clone();
@@ -1261,7 +1261,7 @@ impl Workspace {
         .detach();
     }
 
-    /// 选一个备份 zip，校验后放入待恢复目录；重启石渠后生效（旧数据会保留在 recovery/ 下）。
+    /// 选一个备份 zip，校验后放入待恢复目录；重启轻雀后生效（旧数据会保留在 recovery/ 下）。
     fn restore_backup(&mut self, _: &RestoreBackup, _: &mut Window, cx: &mut Context<Self>) {
         let rx =
             cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("恢复".into()), ..Default::default() });
@@ -1271,7 +1271,7 @@ impl Workspace {
             this.update(cx, |this, cx| this.show_toast("正在校验备份…".into(), cx)).ok();
             let res = cx.background_spawn(async move { crate::backup::stage_restore(&path) }).await;
             this.update(cx, |this, cx| match res {
-                Ok(()) => this.show_toast_for("备份已就绪：请退出并重新打开石渠完成恢复（当前数据会保留在 recovery/ 目录）".into(), 12000, cx),
+                Ok(()) => this.show_toast_for("备份已就绪：请退出并重新打开轻雀完成恢复（当前数据会保留在 recovery/ 目录）".into(), 12000, cx),
                 Err(e) => this.show_toast_for(format!("恢复失败：{e:#}"), 5000, cx),
             })
             .ok();
@@ -2291,7 +2291,7 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, w, cx| this.cycle_theme(&CycleTheme, w, cx)))
                             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, w, cx| this.follow_system_theme(w, cx))),
                     )
-                    .child(icon_button("about", "info", "关于石渠", cx).on_click(cx.listener(|this, _, w, cx| this.about(&About, w, cx)))),
+                    .child(icon_button("about", "info", "关于轻雀", cx).on_click(cx.listener(|this, _, w, cx| this.about(&About, w, cx)))),
             )
     }
 
@@ -3067,9 +3067,9 @@ impl Workspace {
                     .items_center()
                     .gap(px(6.))
                     .child(logo(96.))
-                    .child(div().mt(px(8.)).text_size(px(24.)).font_weight(FontWeight::BOLD).text_color(t.text).child(crate::i18n::tr("石渠")))
-                    .child(div().text_size(px(13.)).text_color(t.text_muted).child(format!("Stonebrook {}", env!("CARGO_PKG_VERSION"))))
-                    .child(div().mt(px(10.)).text_size(px(15.)).text_color(t.text_secondary).child(crate::i18n::tr("藏书于石，引水成渠")))
+                    .child(div().mt(px(8.)).text_size(px(24.)).font_weight(FontWeight::BOLD).text_color(t.text).child(crate::i18n::tr("轻雀")))
+                    .child(div().text_size(px(13.)).text_color(t.text_muted).child(format!("EasyLark {}", env!("CARGO_PKG_VERSION"))))
+                    .child(div().mt(px(10.)).text_size(px(15.)).text_color(t.text_secondary).child(crate::i18n::tr("轻盈书写，灵雀成篇")))
                     .child(
                         div()
                             .mt(px(18.))

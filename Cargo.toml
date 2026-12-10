@@ -1,9 +1,9 @@
 [package]
 name = "stonebrook"
-version = "2.8.0"
+version = "2.8.1"
 edition = "2021"
 license = "MIT"
-description = "石渠 Stonebrook — 本地块级文档编辑器"
+description = "轻雀 EasyLark — 本地块级文档编辑器"
 
 [features]
 # 开发用：脚本驱动的端到端测试（STONEBROOK_SCRIPT）、压测数据生成与菜单入口。

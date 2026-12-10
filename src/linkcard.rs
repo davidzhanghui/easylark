@@ -158,7 +158,7 @@ pub(crate) fn agent_with_timeout(secs: u64) -> ureq::Agent {
         .proxy(proxy())
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(secs)))
-        .user_agent(concat!("Stonebrook/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("EasyLark/", env!("CARGO_PKG_VERSION")))
         .build()
         .new_agent()
 }

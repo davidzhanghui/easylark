@@ -57,7 +57,7 @@ const STATE_TPL: &str =
 const GANTT_TPL: &str = "gantt\n    title 项目计划\n    dateFormat YYYY-MM-DD\n    section 设计\n    需求评审 :done, a1, 2026-11-02, 3d\n    交互设计 :active, a2, after a1, 5d\n    section 开发\n    后端接口 :b1, after a2, 7d\n    前端页面 :b2, after a2, 6d\n    上线 :milestone, after b1, 0d";
 const PIE_TPL: &str = "pie title 时间都去哪儿了\n    \"写作\" : 42\n    \"阅读\" : 25\n    \"开会\" : 18\n    \"摸鱼\" : 15";
 const ER_TPL: &str = "erDiagram\n    USER ||--o{ ORDER : 下单\n    ORDER ||--|{ ITEM : 包含\n    USER {\n        int id PK\n        string name\n    }\n    ORDER {\n        int id PK\n        date created\n    }";
-const MIND_TPL: &str = "mindmap\n  root((石渠))\n    块编辑器\n      表格\n      代码块\n    绘图\n      流程图\n      时序图\n    本地优先";
+const MIND_TPL: &str = "mindmap\n  root((轻雀))\n    块编辑器\n      表格\n      代码块\n    绘图\n      流程图\n      时序图\n    本地优先";
 pub(super) const HTML_TPL: &str = "<div style=\"padding:20px;border-radius:14px;background:linear-gradient(135deg,#3b6cf6,#8b5cf6);color:white\">\n  <h3 style=\"margin:0 0 6px\">Hello HTML 👋</h3>\n  <p style=\"margin:0;opacity:.9\">在下方编辑源码，预览实时更新</p>\n</div>";
 
 pub fn slash_items() -> Vec<SlashItem> {

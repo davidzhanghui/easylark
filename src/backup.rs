@@ -99,16 +99,16 @@ pub fn export(store: &crate::store::Store, dest: &Path) -> Result<ExportStats> {
 
 /// 校验备份并解压到待恢复目录；下次启动生效。可在后台线程执行。
 pub fn stage_restore(zip_path: &Path) -> Result<()> {
-    let mut ar = ZipArchive::new(File::open(zip_path)?).map_err(|_| anyhow!("不是有效的石渠备份文件"))?;
+    let mut ar = ZipArchive::new(File::open(zip_path)?).map_err(|_| anyhow!("不是有效的轻雀备份文件"))?;
     let manifest: Manifest = {
-        let f = ar.by_name("manifest.json").map_err(|_| anyhow!("不是石渠备份文件（缺少 manifest.json）"))?;
+        let f = ar.by_name("manifest.json").map_err(|_| anyhow!("不是轻雀备份文件（缺少 manifest.json）"))?;
         serde_json::from_reader(f).map_err(|_| anyhow!("备份信息损坏"))?
     };
     if manifest.format != FORMAT {
         bail!("备份格式版本 {} 不受支持", manifest.format);
     }
     if manifest.schema > crate::store::schema_version() {
-        bail!("备份来自更新版本的石渠（库版本 {} > {}），请先升级应用", manifest.schema, crate::store::schema_version());
+        bail!("备份来自更新版本的轻雀（库版本 {} > {}），请先升级应用", manifest.schema, crate::store::schema_version());
     }
     ar.by_name(DB_FILE).map_err(|_| anyhow!("备份里没有数据库"))?;
 
