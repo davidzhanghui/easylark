@@ -1,7 +1,7 @@
 # 截图回归（tools/harness）
 
 用 `STONEBROOK_SCRIPT` 回放一份逐行脚本操作窗口，在进程内截图（不需要「屏幕录制」权限）。
-每次运行都用输出目录下全新的 `data/` 作为数据目录（`STONEBROOK_DATA_DIR`），**不会碰 `~/Stonebrook`**。
+每次运行都用输出目录下全新的 `data/` 作为数据目录（`EASYLARK_DATA_DIR`），**不会碰 `~/EasyLark`**。
 
 Python 一律用项目根目录的 venv（需要 Pillow）：
 

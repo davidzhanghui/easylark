@@ -1,6 +1,6 @@
 [package]
 name = "stonebrook"
-version = "2.8.1"
+version = "2.8.2"
 edition = "2021"
 license = "MIT"
 description = "轻雀 EasyLark — 本地块级文档编辑器"

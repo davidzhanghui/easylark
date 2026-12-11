@@ -291,7 +291,7 @@
       <span class="badge">Rust + GPUI</span>
       <span class="badge" data-i18n="b_metal">Metal 直接绘制</span>
       <span class="badge">macOS 12+</span>
-      <span class="badge">v2.8.1</span>
+      <span class="badge">v2.8.2</span>
     </div>
     <div class="cta">
       <a class="btn btn-water" href="#install">
@@ -509,8 +509,8 @@
     </div>
     <div class="stone" aria-label="数据目录结构">
       <div class="tree">
-        <div class="dir">~/Stonebrook/ <span class="c" style="font-weight:400;" data-i18n="tree_legacy">（沿用底层目录便于老用户迁移）</span></div>
-        <div>├─ <span class="db">stonebrook.db</span><span class="c" data-i18n="tree_db">文档、画板、表格……全部内容</span></div>
+        <div class="dir">~/EasyLark/</div>
+        <div>├─ <span class="db">easylark.db</span><span class="c" data-i18n="tree_db">文档、画板、表格……全部内容</span></div>
         <div>├─ assets/<span class="c" data-i18n="tree_assets">图片、音视频与附件相对引用</span></div>
         <div>└─ recovery/<span class="c" data-i18n="tree_rec">迁移、损坏或恢复前的原数据</span></div>
       </div>
@@ -546,7 +546,7 @@
     <div class="sec-head">
       <div class="kicker">Get it</div>
       <h2 data-i18n="dl_h2">下载轻雀 EasyLark</h2>
-      <p data-i18n="dl_p">当前版本 v2.8.1，需要 macOS 12 或更新版本。</p>
+      <p data-i18n="dl_p">当前版本 v2.8.2，需要 macOS 12 或更新版本。</p>
     </div>
     <div class="install">
       <div class="box">
@@ -555,11 +555,11 @@
         <div class="dl">
           <a href="https://github.com/davidzhanghui/easylark/releases/latest">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
-            <div><b data-i18n="dl_arm">Apple 芯片</b><span>M1 / M2 / M3 / M4 · arm64</span></div><em>EasyLark-2.8.1-arm64.dmg</em>
+            <div><b data-i18n="dl_arm">Apple 芯片</b><span>M1 / M2 / M3 / M4 · arm64</span></div><em>EasyLark-2.8.2-arm64.dmg</em>
           </a>
           <a href="https://github.com/davidzhanghui/easylark/releases/latest">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 20h16"/></svg>
-            <div><b data-i18n="dl_x86">Intel 芯片</b><span>x86_64</span></div><em>EasyLark-2.8.1-x86_64.dmg</em>
+            <div><b data-i18n="dl_x86">Intel 芯片</b><span>x86_64</span></div><em>EasyLark-2.8.2-x86_64.dmg</em>
           </a>
         </div>
         <p class="note" data-i18n="dl_note">发布包由 GitHub Actions 自动构建并附带 SHA-256 校验与 Ed25519 签名。首次打开如遇系统拦截，请在「系统设置 → 隐私与安全性」中放行。</p>
@@ -578,7 +578,7 @@ scripts/build.sh</code></pre>
 cd easylark
 cargo run --release" data-i18n="copy">复制</button>
         </div>
-        <p class="note" data-i18n="dl_dir_note">数据目录默认 <code>~/Stonebrook/</code>，可用环境变量 <code>STONEBROOK_DATA_DIR</code> 覆盖。</p>
+        <p class="note" data-i18n="dl_dir_note">数据目录默认 <code>~/EasyLark/</code>，可用环境变量 <code>EASYLARK_DATA_DIR</code> 覆盖。</p>
       </div>
     </div>
   </div>
@@ -586,7 +586,7 @@ cargo run --release" data-i18n="copy">复制</button>
 
 <footer>
   <div class="wrap">
-    <div class="f-brand"><img src="assets/app-icon.svg" alt=""><div><b>轻雀 EasyLark</b><span data-i18n="foot_tag">轻盈书写，灵雀成篇 · v2.8.1</span></div></div>
+    <div class="f-brand"><img src="assets/app-icon.svg" alt=""><div><b>轻雀 EasyLark</b><span data-i18n="foot_tag">轻盈书写，灵雀成篇 · v2.8.2</span></div></div>
     <p>MIT License · <a href="https://github.com/davidzhanghui/easylark" target="_blank" rel="noopener">GitHub</a> · <a href="https://github.com/davidzhanghui/easylark/blob/main/docs/FEATURES.md" target="_blank" rel="noopener" data-i18n="foot_feat">完整功能清单</a> · <a href="https://github.com/davidzhanghui/easylark/releases" target="_blank" rel="noopener">Releases</a> · <a href="https://davidzhanghui.github.io/easy-series/" target="_blank" rel="noopener" data-i18n="foot_series">轻系列主页</a></p>
   </div>
 </footer>
@@ -734,13 +734,13 @@ cargo run --release" data-i18n="copy">复制</button>
       loc_f2_t: '失败看得见', loc_f2_p: '写库失败会在界面顶部提示原因，绝不静默丢数据。',
       loc_f3_t: '损坏不覆盖', loc_f3_p: '文档无法解析时原文备份到 <code>recovery/</code>，绝不把空内容写回去。',
       loc_f4_t: '完整备份与恢复', loc_f4_p: '一键打包数据库快照和资源为 zip；恢复前旧数据移至 <code>recovery/</code> 留存。',
-      tree_legacy: '（沿用底层目录便于老用户迁移）', tree_db: '文档、画板、表格……全部内容', tree_assets: '图片、音视频与附件相对引用', tree_rec: '迁移、损坏或恢复前的原数据',
+      tree_db: '文档、画板、表格……全部内容', tree_assets: '图片、音视频与附件相对引用', tree_rec: '迁移、损坏或恢复前的原数据',
       more_h2: '顺手的小细节', m1_t: '命令面板', m1_s: '输入拼音 daochu，就能找到「导出为 PDF」。', m2_t: '深浅主题', m2_s: '一键切换，公式和图表跟着一起变色。', m3_t: '专注模式', m3_s: '隐藏侧栏和工具栏，只留下正文。',
-      dl_h2: '下载轻雀 EasyLark', dl_p: '当前版本 v2.8.1，需要 macOS 12 或更新版本。', dl_pkg_h: '桌面安装包', dl_pkg_p: '下载对应芯片的 DMG，把「轻雀.app」拖进「应用程序」。', dl_arm: 'Apple 芯片', dl_x86: 'Intel 芯片',
+      dl_h2: '下载轻雀 EasyLark', dl_p: '当前版本 v2.8.2，需要 macOS 12 或更新版本。', dl_pkg_h: '桌面安装包', dl_pkg_p: '下载对应芯片的 DMG，把「轻雀.app」拖进「应用程序」。', dl_arm: 'Apple 芯片', dl_x86: 'Intel 芯片',
       dl_note: '发布包由 GitHub Actions 自动构建并附带 SHA-256 校验与 Ed25519 签名。首次打开如遇系统拦截，请在「系统设置 → 隐私与安全性」中放行。',
       dl_src_h: '从源码构建', dl_src_p: '需要 Rust 1.85+ 和 Xcode 命令行工具，不需要单独安装 Metal 工具链。', copy: '复制',
-      dl_dir_note: '数据目录默认 <code>~/Stonebrook/</code>，可用环境变量 <code>STONEBROOK_DATA_DIR</code> 覆盖。',
-      foot_tag: '轻盈书写，灵雀成篇 · v2.8.1', foot_feat: '完整功能清单', foot_series: '轻系列主页'
+      dl_dir_note: '数据目录默认 <code>~/EasyLark/</code>，可用环境变量 <code>EASYLARK_DATA_DIR</code> 覆盖。',
+      foot_tag: '轻盈书写，灵雀成篇 · v2.8.2', foot_feat: '完整功能清单', foot_series: '轻系列主页'
     },
     en: {
       brand_short: 'EasyLark<span class="en">轻雀</span>',
@@ -782,13 +782,13 @@ cargo run --release" data-i18n="copy">复制</button>
       loc_f2_t: 'Visible Failures', loc_f2_p: 'Any read, write, or serialization issue surfaces clearly in the top banner—never silent loss.',
       loc_f3_t: 'Corruption Guard', loc_f3_p: 'Unparseable payloads are copied verbatim to <code>recovery/</code> before refusing to overwrite.',
       loc_f4_t: 'Full Backup & Restore', loc_f4_p: 'Export database snapshot + assets as one zip; restores move prior data safely to <code>recovery/</code>.',
-      tree_legacy: '(kept from Stonebrook for seamless migration)', tree_db: 'Documents, boards, tables & FTS5 index', tree_assets: 'Relative image, audio & file attachments', tree_rec: 'Pre-migration & pre-restore snapshots',
+      tree_db: 'Documents, boards, tables & FTS5 index', tree_assets: 'Relative image, audio & file attachments', tree_rec: 'Pre-migration & pre-restore snapshots',
       more_h2: 'Thoughtful details', m1_t: 'Command Palette', m1_s: 'Type pinyin or English to invoke any export or editor action.', m2_t: 'Light & Dark Themes', m2_s: 'Switch instantly with ⇧⌘D—diagrams and formulas adapt automatically.', m3_t: 'Focus Mode', m3_s: 'Hide sidebars and chrome to keep only your writing.',
-      dl_h2: 'Download EasyLark', dl_p: 'Version v2.8.1 · Requires macOS 12 or later.', dl_pkg_h: 'macOS Installer', dl_pkg_p: 'Download the DMG for your Mac architecture and drag 轻雀.app to Applications.', dl_arm: 'Apple Silicon', dl_x86: 'Intel',
+      dl_h2: 'Download EasyLark', dl_p: 'Version v2.8.2 · Requires macOS 12 or later.', dl_pkg_h: 'macOS Installer', dl_pkg_p: 'Download the DMG for your Mac architecture and drag 轻雀.app to Applications.', dl_arm: 'Apple Silicon', dl_x86: 'Intel',
       dl_note: 'Built by GitHub Actions with SHA-256 checksums and Ed25519 signatures. Allow in System Settings → Privacy & Security if prompted on first launch.',
       dl_src_h: 'Build from Source', dl_src_p: 'Requires Rust 1.85+ and Xcode Command Line Tools. No separate Metal toolchain needed.', copy: 'Copy',
-      dl_dir_note: 'Default data directory is <code>~/Stonebrook/</code> (override with <code>STONEBROOK_DATA_DIR</code>).',
-      foot_tag: 'Write light, let ideas take flight · v2.8.1', foot_feat: 'Feature List (ZH)', foot_series: 'Easy Series'
+      dl_dir_note: 'Default data directory is <code>~/EasyLark/</code> (override with <code>EASYLARK_DATA_DIR</code>).',
+      foot_tag: 'Write light, let ideas take flight · v2.8.2', foot_feat: 'Feature List (ZH)', foot_series: 'Easy Series'
     }
   };
 

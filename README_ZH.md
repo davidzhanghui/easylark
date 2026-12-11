@@ -28,7 +28,7 @@
 
 没有账号、没有云端，数据只在本机一个 SQLite 文件里（只有「网页卡片」和「检查更新」按需联网，可在设置中一键关闭）。
 
-> **当前版本 2.8.1** · 仅支持 macOS 12+（依赖 AppKit、WKWebView、AVFoundation）。
+> **当前版本 2.8.2** · 仅支持 macOS 12+（依赖 AppKit、WKWebView、AVFoundation）。
 
 <p align="center">
   <a href="docs/assets/easylark-promo.mp4"><img src="docs/assets/promo-poster.png" width="760" alt="轻雀 EasyLark 产品宣传片"></a><br>
@@ -43,7 +43,7 @@
 
 - **Metal 原生极速**：以 Rust + GPUI 直接绘制界面，通过虚拟列表渲染 `Vec<Arc<Block>>`，内建百万字压测文档与帧耗时面板（`src/seed.rs`）。
 - **四合一全屏编辑器**：在文档中双击嵌入块，即可切入全屏 **画板**（60 模板 / ~2.3 万素材）、**Excalidraw 兼容草图**、**IronCalc 电子表格**（497 个函数）与 **多维表格**（6 种视图、10 万行双向虚拟滚动）。
-- **零绑定本地金库**：所有数据汇总至 `~/Stonebrook/stonebrook.db`（WAL + FTS5 全文检索）与相对路径 `assets/`，整个文件夹复制即可备份迁移。
+- **零绑定本地金库**：所有数据汇总至 `~/EasyLark/easylark.db`（WAL + FTS5 全文检索）与相对路径 `assets/`，整个文件夹复制即可备份迁移。
 
 ---
 
@@ -99,7 +99,7 @@ flowchart TB
         CONV["convert<br/>HTML ⇄ 块 ⇄ Markdown"]
         RD[("只读连接<br/>query_only")]
         WQ["后台单写线程<br/>有序队列 · 按 key 合并"]
-        DB[("SQLite · WAL + FTS5<br/>~/Stonebrook/stonebrook.db")]
+        DB[("SQLite · WAL + FTS5<br/>~/EasyLark/easylark.db")]
     end
     WS --> ED --> MODEL
     WS --> EMB --> OBJ
@@ -116,8 +116,8 @@ flowchart TB
 
 ### 数据与可靠性设计
 
-- **数据位置**：默认沿用历史目录 `~/Stonebrook/`（便于 Stonebrook 老用户平滑无缝升级，可用 `STONEBROOK_DATA_DIR` 覆盖），包含 `stonebrook.db`、`assets/`（统一存 `stonebrook://asset/<文件名>` 相对路径）与 `recovery/`。
-- **完整备份 / 恢复**：「文件 → 导出完整备份…」打包 `stonebrook.db` 快照 + `assets/` 为 zip；「从备份恢复…」校验暂存后重启生效，原数据保留在 `recovery/pre-restore-<时间>/`。
+- **数据位置**：默认位于 `~/EasyLark/`（可用 `EASYLARK_DATA_DIR` 覆盖），包含 `easylark.db`、`assets/`（统一存 `stonebrook://asset/<文件名>` 相对路径）与 `recovery/`。
+- **完整备份 / 恢复**：「文件 → 导出完整备份…」打包 `easylark.db` 快照 + `assets/` 为 zip；「从备份恢复…」校验暂存后重启生效，原数据保留在 `recovery/pre-restore-<时间>/`。
 - **单写线程 + WAL 无阻塞**：所有写入进同一个后台写线程按提交顺序执行（文档与嵌入对象按 key 合并快照）；UI 使用 `query_only` 只读连接，读写互不阻塞，退出前等待写队列清空。
 - **损坏保护与向前兼容**：JSON 或嵌入对象无法解码时先将原始字节备份到 `recovery/` 再拒绝覆盖；旧版遇到新块类型降级为占位并原样写回；升级前自动备份 `recovery/pre-migrate-v<N>-<时间>.db`。
 - **WebView 隔离**：所有离屏与内嵌 WKWebView 均使用非持久化数据仓库（不留 Cookie / LocalStorage），外链交由系统浏览器打开，网页卡片抓取拒绝内网与回环地址。

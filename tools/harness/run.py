@@ -4,7 +4,7 @@
   输出目录默认 /tmp/stonebrook-run：截图 <名字>.png、日志 log、数据目录 data/（每次清空重建）
   STONEBROOK_BIN 默认本仓库的 target/release/stonebrook（需要带 dev 功能编译：cargo build --release）
 
-不会碰 ~/Stonebrook：数据目录由 STONEBROOK_DATA_DIR 指向输出目录下的 data/。
+不会碰 ~/EasyLark：数据目录由 EASYLARK_DATA_DIR 指向输出目录下的 data/。
 脚本命令见 src/autotest.rs；脚本末尾自动补一行 quit。
 """
 import os, shutil, subprocess, sys
@@ -31,7 +31,7 @@ def run(script_path, work, binary=None, extra_env=None):
     env = {
         'HOME': os.path.expanduser('~'),
         'PATH': '/opt/homebrew/bin:/usr/bin:/bin',
-        'STONEBROOK_DATA_DIR': data,
+        'EASYLARK_DATA_DIR': data,
         'STONEBROOK_SCRIPT': script,
         'STONEBROOK_SHOT_DIR': work,
         'STONEBROOK_FORCE_DRAW': '1',

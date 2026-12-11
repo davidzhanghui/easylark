@@ -1,6 +1,6 @@
 //! 完整备份 / 恢复：把数据库与 assets 目录打成一个 zip，换机器或出问题时可整体还原。
 //!
-//! 包内容：`manifest.json`（格式版本、库版本）、`stonebrook.db`（`VACUUM INTO` 的一致快照）、`assets/**`。
+//! 包内容：`manifest.json`（格式版本、库版本）、`easylark.db`（`VACUUM INTO` 的一致快照）、`assets/**`。
 //! 数据里的资源都是相对引用（见 `assets`），换目录 / 换机器恢复不需要改写路径。
 //! 恢复分两步，避免在运行中替换正在使用的数据库：
 //! 1. `stage_restore`：校验并解压到数据目录下的 `restore-pending/`；

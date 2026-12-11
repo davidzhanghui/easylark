@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(to_ref_with("/data/assets/ab/x.png", p).as_deref(), Some("stonebrook://asset/ab/x.png"));
         assert_eq!(to_ref_with("/other/x.png", p), None);
         assert_eq!(to_ref_with("见 /data/assets/x.png", p), None, "正文里提到的路径不转换");
-        assert_eq!(to_ref_with("/data/assets/../stonebrook.db", p), None);
+        assert_eq!(to_ref_with("/data/assets/../easylark.db", p), None);
         assert_eq!(resolve_with("stonebrook://asset/ab/x.png", p).as_deref(), Some("/data/assets/ab/x.png"));
         assert_eq!(resolve_with("stonebrook://asset/../x", p), None);
         let mut v = serde_json::json!({"a": ["/data/assets/1.png", {"b": "/data/assets/d/2.png"}], "c": 3});

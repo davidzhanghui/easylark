@@ -28,7 +28,7 @@ The editor and its interface are built from scratch: block editing, a pinyin-sea
 
 No account. No cloud. Every word and canvas stays in a single local SQLite database on your Mac (only link cards and optional update checks touch the network, and both can be turned off in Settings).
 
-> **Version 2.8.1** · macOS 12+ only (AppKit, WKWebView, AVFoundation).  
+> **Version 2.8.2** · macOS 12+ only (AppKit, WKWebView, AVFoundation).  
 > The English UI dictionary (`assets/i18n/en.tsv`) covers the main window (sidebar, menus, command palette, settings, slash menu, toolbars). Some full-screen sub-editors remain in Simplified Chinese.
 
 <p align="center">
@@ -44,7 +44,7 @@ Modern all-in-one workspaces often wrap a heavy browser runtime around a remote 
 
 - **Native Speed at Scale**: Direct Metal GPU drawing via GPUI with virtual list painting (`Vec<Arc<Block>>`), built and stress-tested against million-character documents (`src/seed.rs`).
 - **Four Full-Screen Studios in One App**: Double-click any embedded block to open a full-screen **Board** (60 templates, ~23,000 assets), **Excalidraw-compatible Sketch**, **IronCalc Spreadsheet** (497 Excel functions), or **Multi-View Database** (table, kanban, gallery, Gantt, calendar, form).
-- **Zero Lock-In Local Vault**: Stored in `~/Stonebrook/stonebrook.db` (WAL mode + FTS5 full-text search) plus relative `assets/`. Copy the folder and you have a complete, portable backup.
+- **Zero Lock-In Local Vault**: Stored in `~/EasyLark/easylark.db` (WAL mode + FTS5 full-text search) plus relative `assets/`. Copy the folder and you have a complete, portable backup.
 
 ---
 
@@ -100,7 +100,7 @@ flowchart TB
         CONV["convert<br/>HTML ⇄ Blocks ⇄ Markdown"]
         RD[("Read-Only Conn<br/>query_only")]
         WQ["Single Writer Thread<br/>Ordered Queue · Coalesce by Key"]
-        DB[("SQLite · WAL + FTS5<br/>~/Stonebrook/stonebrook.db")]
+        DB[("SQLite · WAL + FTS5<br/>~/EasyLark/easylark.db")]
     end
     WS --> ED --> MODEL
     WS --> EMB --> OBJ
@@ -117,7 +117,7 @@ flowchart TB
 
 ### Data Durability & Local Isolation
 
-- **Storage Location**: `~/Stonebrook/` (legacy directory kept for seamless migration; override with `STONEBROOK_DATA_DIR`), containing `stonebrook.db`, `assets/` (referenced via relative `stonebrook://asset/<name>` URIs), and `recovery/`.
+- **Storage Location**: `~/EasyLark/` (override with `EASYLARK_DATA_DIR`), containing `easylark.db`, `assets/` (referenced via relative `stonebrook://asset/<name>` URIs), and `recovery/`.
 - **Single-Writer WAL Pipeline**: All mutations flow through one sequential background writer thread with key coalescing (`src/store.rs`), while the UI reads from a `query_only` WAL connection without blocking. Window close/quit drains pending writes cleanly.
 - **Corruption & Migration Safeguards**: Unparseable documents or embed payloads are backed up verbatim to `recovery/` before refusing to overwrite; schema migrations snapshot `recovery/pre-migrate-v<N>-<time>.db` first.
 - **Non-Persistent WebView Sandbox**: Offscreen/embedded `WKWebView` instances use non-persistent data stores (no cookies or localStorage) and block navigation outside local content; link-card fetching rejects private/loopback IPs on every redirect hop.

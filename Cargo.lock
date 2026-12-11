@@ -6121,7 +6121,7 @@ dependencies = [
 
 [[package]]
 name = "stonebrook"
-version = "2.8.1"
+version = "2.8.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

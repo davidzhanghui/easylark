@@ -687,7 +687,7 @@ mod tests {
             sig_url: Some("https://x/s.txt.sig".into()),
             size: 12345,
         };
-        let app = PathBuf::from("/Users/me/Stonebrook/updates/2.6.0/app/轻雀.app");
+        let app = PathBuf::from("/Users/me/EasyLark/updates/2.6.0/app/轻雀.app");
         let raw = serde_json::to_string(&(rel.clone(), app.clone())).unwrap();
         let back: (Release, PathBuf) = serde_json::from_str(&raw).unwrap();
         assert_eq!(back, (rel, app));

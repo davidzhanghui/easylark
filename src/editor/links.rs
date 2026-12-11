@@ -323,7 +323,7 @@ mod tests {
 
     #[test]
     fn seek_links_round_trip() {
-        let url = seek_link(754.26, "/Users/x/Stonebrook/assets/ab12.m4a");
+        let url = seek_link(754.26, "/Users/x/EasyLark/assets/ab12.m4a");
         assert_eq!(url, "stonebrook://seek/754.3?ab12.m4a");
         assert_eq!(seek_link_target(&url), Some((754.3, "ab12.m4a")));
         assert_eq!(seek_link_target("stonebrook://seek/abc?x.m4a"), None);

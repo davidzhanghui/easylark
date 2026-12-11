@@ -1,4 +1,4 @@
-//! 本地存储：SQLite（~/Stonebrook/stonebrook.db）。
+//! 本地存储：SQLite（~/EasyLark/easylark.db）。
 //! 文档内容以 JSON 存一列，另存一份纯文本用于全文搜索。
 //!
 //! 写入模型：所有写操作都进同一个后台写线程的有序队列（单写者，顺序与提交顺序一致）。
@@ -24,13 +24,12 @@ pub const FLUSH_TIMEOUT: Duration = Duration::from_secs(10);
 /// 用户可见的品牌名。
 pub const APP_NAME: &str = "轻雀";
 pub const APP_NAME_EN: &str = "EasyLark";
-/// 数据目录名与数据库文件名（保留 Stonebrook 目录确保老用户数据无缝继承）。
-pub const DATA_DIR_NAME: &str = "Stonebrook";
-pub const DB_FILE: &str = "stonebrook.db";
-pub const EASYLARK_DATA_DIR_ENV: &str = "EASYLARK_DATA_DIR";
-pub const DATA_DIR_ENV: &str = "STONEBROOK_DATA_DIR";
+/// 数据目录名与数据库文件名。
+pub const DATA_DIR_NAME: &str = "EasyLark";
+pub const DB_FILE: &str = "easylark.db";
+pub const DATA_DIR_ENV: &str = "EASYLARK_DATA_DIR";
 
-/// 测试里改 `STONEBROOK_DATA_DIR`（进程级环境变量）前先拿这把锁，避免并行的测试互相覆盖。
+/// 测试里改 `EASYLARK_DATA_DIR`（进程级环境变量）前先拿这把锁，避免并行的测试互相覆盖。
 #[cfg(test)]
 pub static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -145,9 +144,9 @@ pub fn new_uuid() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// 数据目录：默认 ~/Stonebrook，优先读 EASYLARK_DATA_DIR，兼容 STONEBROOK_DATA_DIR。
+/// 数据目录：默认 ~/EasyLark，可用 EASYLARK_DATA_DIR 覆盖。
 pub fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os(EASYLARK_DATA_DIR_ENV).or_else(|| std::env::var_os(DATA_DIR_ENV)) {
+    if let Some(dir) = std::env::var_os(DATA_DIR_ENV) {
         return PathBuf::from(dir);
     }
     dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(DATA_DIR_NAME)
@@ -1202,5 +1201,28 @@ mod tests {
         assert_eq!(roots, vec![a, a1, b]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_dir_uses_easylark_default_and_env_only() {
+        let _env = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_easylark = std::env::var_os(DATA_DIR_ENV);
+        let old_legacy = std::env::var_os("STONEBROOK_DATA_DIR");
+
+        std::env::remove_var(DATA_DIR_ENV);
+        std::env::set_var("STONEBROOK_DATA_DIR", "/tmp/legacy-stonebrook-ignored");
+        assert_eq!(data_dir().file_name().and_then(|s| s.to_str()), Some("EasyLark"));
+
+        std::env::set_var(DATA_DIR_ENV, "/tmp/custom-easylark-dir");
+        assert_eq!(data_dir(), PathBuf::from("/tmp/custom-easylark-dir"));
+
+        match old_easylark {
+            Some(v) => std::env::set_var(DATA_DIR_ENV, v),
+            None => std::env::remove_var(DATA_DIR_ENV),
+        }
+        match old_legacy {
+            Some(v) => std::env::set_var("STONEBROOK_DATA_DIR", v),
+            None => std::env::remove_var("STONEBROOK_DATA_DIR"),
+        }
     }
 }
