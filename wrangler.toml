@@ -1,6 +1,6 @@
 # 官网静态站：把 docs/ 部署到 Cloudflare Workers Assets
 # 仪表盘 Path 填 /（仓库根），Build 留空，Deploy: npx wrangler deploy
-name = "stone-brook"
+name = "easylark"
 compatibility_date = "2026-11-07"
 
 [assets]
