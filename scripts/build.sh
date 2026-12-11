@@ -76,7 +76,7 @@ cat >"$APP/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleName</key><string>轻雀</string>
   <key>CFBundleDisplayName</key><string>轻雀</string>
-  <key>CFBundleIdentifier</key><string>app.stonebrook</string>
+  <key>CFBundleIdentifier</key><string>com.shulan.easylark</string>
   <key>CFBundleExecutable</key><string>Stonebrook</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -112,7 +112,7 @@ fi
 codesign --verify --deep --strict "$APP" || fail "签名校验失败"
 if [ "${REQUIRE_CODESIGN:-0}" = "1" ]; then
   req=$(codesign -d -r - "$APP" 2>&1)
-  if echo "$req" | grep -q "cdhash" || ! echo "$req" | grep -q 'identifier "app.stonebrook"'; then
+  if echo "$req" | grep -q "cdhash" || ! echo "$req" | grep -q 'identifier "com.shulan.easylark"'; then
     fail "签名结果未绑定固定证书，拒绝发版: $req"
   fi
 fi
@@ -137,7 +137,7 @@ du -sh "$APP" 2>/dev/null | sed 's/^/  /'
 if [ "$RUN" = 1 ]; then
   if pgrep -x Stonebrook >/dev/null; then
     echo "  轻雀正在运行，先退出旧进程"
-    osascript -e 'quit app id "app.stonebrook"' >/dev/null 2>&1 || true
+    osascript -e 'quit app id "com.shulan.easylark"' >/dev/null 2>&1 || true
     for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -x Stonebrook >/dev/null || break; sleep 0.5; done
     pkill -x Stonebrook 2>/dev/null || true
   fi

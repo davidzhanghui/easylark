@@ -324,7 +324,7 @@ fn single_instance() -> Option<std::fs::File> {
     match file.try_lock() {
         Ok(()) => Some(file),
         Err(_) => {
-            let _ = std::process::Command::new("open").arg("-b").arg("app.stonebrook").status();
+            let _ = std::process::Command::new("open").arg("-b").arg("com.shulan.easylark").status();
             std::process::exit(0);
         }
     }
@@ -414,7 +414,7 @@ fn main() {
                         traffic_light_position: Some(point(px(16.), px(18.))),
                     }),
                     window_min_size: Some(size(px(720.), px(480.))),
-                    app_id: Some("app.stonebrook".into()),
+                    app_id: Some("com.shulan.easylark".into()),
                     // 脚本测试模式下用浮动窗口，避免被其他窗口遮挡后 GPUI 暂停绘制
                     kind: if std::env::var_os("STONEBROOK_SCRIPT").is_some() { WindowKind::Floating } else { WindowKind::Normal },
                     ..Default::default()

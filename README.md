@@ -28,7 +28,7 @@ The editor and its interface are built from scratch: block editing, a pinyin-sea
 
 No account. No cloud. Every word and canvas stays in a single local SQLite database on your Mac (only link cards and optional update checks touch the network, and both can be turned off in Settings).
 
-> **Version 2.8.2** · macOS 12+ only (AppKit, WKWebView, AVFoundation).  
+> **Version 2.8.3** · macOS 12+ only (AppKit, WKWebView, AVFoundation).  
 > The English UI dictionary (`assets/i18n/en.tsv`) covers the main window (sidebar, menus, command palette, settings, slash menu, toolbars). Some full-screen sub-editors remain in Simplified Chinese.
 
 <p align="center">

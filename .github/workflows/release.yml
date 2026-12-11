@@ -54,8 +54,8 @@ jobs:
             echo "::error::Missing CODESIGN_CERT_P12_BASE64 or CODESIGN_CERT_PASSWORD secret"
             exit 1
           fi
-          CERT_PATH="$RUNNER_TEMP/stonebrook-codesign.p12"
-          KEYCHAIN_PATH="$RUNNER_TEMP/stonebrook-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/easylark-codesign.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/easylark-signing.keychain-db"
           KEYCHAIN_PASS=$(openssl rand -hex 24)
 
           printf '%s' "$CODESIGN_CERT_P12_BASE64" | tr -d '[:space:]' | base64 -D > "$CERT_PATH"
@@ -107,7 +107,7 @@ jobs:
       - name: Clean up signing keychain
         if: always()
         run: |
-          rm -f "$RUNNER_TEMP/stonebrook-codesign.p12"
+          rm -f "$RUNNER_TEMP/easylark-codesign.p12"
           if [ -n "${CODESIGN_KEYCHAIN:-}" ] && [ -f "$CODESIGN_KEYCHAIN" ]; then
             security delete-keychain "$CODESIGN_KEYCHAIN" || true
           fi

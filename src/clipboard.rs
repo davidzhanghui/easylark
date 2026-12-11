@@ -6,7 +6,7 @@ use objc2_app_kit::{NSPasteboard, NSPasteboardType, NSPasteboardTypeHTML, NSPast
 use objc2_foundation::{NSArray, NSData, NSString};
 
 /// 石渠内部格式：块的 JSON，粘贴回石渠时 100% 无损。
-const STONEBROOK_TYPE: &str = "app.stonebrook.blocks";
+const STONEBROOK_TYPE: &str = "com.shulan.easylark.blocks";
 
 pub struct ClipboardContent {
     pub stonebrook: Option<String>,

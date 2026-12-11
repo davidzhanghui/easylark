@@ -28,7 +28,7 @@
 
 没有账号、没有云端，数据只在本机一个 SQLite 文件里（只有「网页卡片」和「检查更新」按需联网，可在设置中一键关闭）。
 
-> **当前版本 2.8.2** · 仅支持 macOS 12+（依赖 AppKit、WKWebView、AVFoundation）。
+> **当前版本 2.8.3** · 仅支持 macOS 12+（依赖 AppKit、WKWebView、AVFoundation）。
 
 <p align="center">
   <a href="docs/assets/easylark-promo.mp4"><img src="docs/assets/promo-poster.png" width="760" alt="轻雀 EasyLark 产品宣传片"></a><br>
