@@ -233,7 +233,6 @@ Scripted end-to-end tests (`STONEBROOK_SCRIPT=script.txt`, requires `dev` featur
 | --- | --- | --- | --- |
 | **EasyLib** | 轻阅 | Local-first iOS e-book reader & AI companion workspace | [davidzhanghui/easylib](https://github.com/davidzhanghui/easylib) |
 | **EasyGame** | 轻游 | Zero-dependency collection of 31 classic web mini-games | [davidzhanghui/easygame](https://github.com/davidzhanghui/easygame) |
-| **EasyRSS** | 轻订 | Local-first browser RSS / Atom subscription reader | [davidzhanghui/easyrss](https://github.com/davidzhanghui/easyrss) |
 | **EasyMail** | 轻邮 | Local-first multi-account macOS email client & archiver | [davidzhanghui/easymail](https://github.com/davidzhanghui/easymail) |
 | **EasyBar** | 轻吧 | Lightweight macOS text-selection floating toolbar & AI companion | [davidzhanghui/easybar](https://github.com/davidzhanghui/easybar) |
 | **EasyLark** | **轻雀** | **Local-first block editor with boards, sketches, sheets & databases (Rust + GPUI)** | [davidzhanghui/easylark](https://github.com/davidzhanghui/easylark) |

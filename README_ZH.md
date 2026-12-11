@@ -235,7 +235,6 @@ STONEBROOK_FUZZ_SEEDS=2000 STONEBROOK_FUZZ_STEPS=300 cargo test --release random
 | --- | --- | --- | --- |
 | **EasyLib** | 轻阅 | 本地优先的 iOS 电子书阅读与 AI 伴读工作区 | [davidzhanghui/easylib](https://github.com/davidzhanghui/easylib) |
 | **EasyGame** | 轻游 | 零依赖纯前端 31 款经典小游戏合集 | [davidzhanghui/easygame](https://github.com/davidzhanghui/easygame) |
-| **EasyRSS** | 轻订 | 本地优先的浏览器端 RSS / Atom 订阅阅读器 | [davidzhanghui/easyrss](https://github.com/davidzhanghui/easyrss) |
 | **EasyMail** | 轻邮 | 本地优先的多账号 macOS 邮件客户端与归档工具 | [davidzhanghui/easymail](https://github.com/davidzhanghui/easymail) |
 | **EasyBar** | 轻吧 | 轻量精致的 macOS 划词工具条与桌面伴侣 | [davidzhanghui/easybar](https://github.com/davidzhanghui/easybar) |
 | **EasyLark** | **轻雀** | **纯本地块级文档编辑器，内置画板 / 草图 / 电子表格 / 多维表格（Rust + GPUI）** | [davidzhanghui/easylark](https://github.com/davidzhanghui/easylark) |
