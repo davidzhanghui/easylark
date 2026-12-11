@@ -217,19 +217,6 @@
   .note { margin-top:14px; font-size:13.5px; line-height:1.75; color:var(--sub); }
   .note code { font-family:var(--font-mono); font-size:12.5px; padding:1px 6px; border-radius:5px; background:var(--stone-2); color:var(--mid); }
 
-  /* 轻系列家族 */
-  #family { background:var(--stone); padding:84px 0; }
-  .fam-grid { margin-top:34px; display:grid; grid-template-columns:repeat(3,1fr); gap:14px; }
-  .fam-card { display:flex; flex-direction:column; gap:6px; padding:20px 22px; border-radius:16px; text-decoration:none; background:#fff; border:1px solid var(--line); transition:transform .18s, box-shadow .18s, border-color .18s; }
-  .fam-card:hover { transform:translateY(-2px); box-shadow:0 14px 30px rgba(14,44,55,.08); border-color:var(--water); }
-  .fam-card.current { background:linear-gradient(150deg, #0E2C37 0%, #123845 100%); color:var(--on-deep); border-color:rgba(111,211,232,.45); }
-  .fam-top { display:flex; align-items:center; justify-content:space-between; }
-  .fam-top b { font-size:17px; }
-  .fam-top span { font-size:12.5px; padding:2px 9px; border-radius:999px; background:var(--stone-2); color:var(--mid); font-weight:600; }
-  .fam-card.current .fam-top span { background:rgba(111,211,232,.2); color:var(--water); }
-  .fam-card p { font-size:13.5px; color:var(--sub); line-height:1.6; }
-  .fam-card.current p { color:var(--on-deep-dim); }
-
   /* 页脚 */
   footer { padding:56px 0 48px; color:var(--on-deep-dim); background:var(--edge); }
   footer .wrap { display:flex; flex-wrap:wrap; gap:24px 40px; align-items:center; justify-content:space-between; }
@@ -241,7 +228,7 @@
   footer a { color:var(--shine); }
 
   @media (max-width:1000px) {
-    .grid, .fam-grid { grid-template-columns:1fr 1fr; }
+    .grid { grid-template-columns:1fr 1fr; }
     .show { grid-template-columns:1fr; }
     .tabs { position:static; flex-direction:row; overflow-x:auto; margin:0 calc(-1 * var(--gutter)); padding:0 var(--gutter) 6px; scrollbar-width:none; }
     .tab { flex:none; padding:10px 16px; }
@@ -256,7 +243,7 @@
     br.m { display:inline; }
     .hero h1 { font-size:40px; letter-spacing:.03em; }
     section { padding:72px 0; }
-    .grid, .smalls, .install, .facts, .fam-grid { grid-template-columns:1fr; }
+    .grid, .smalls, .install, .facts { grid-template-columns:1fr; }
     .stone { border-radius:26px; padding:26px 22px; }
     .tree { font-size:13.5px; }
     .tree .c { display:block; margin:-6px 0 4px 20px; }
@@ -278,6 +265,7 @@
       <a href="#editors" data-i18n="nav_editors">编辑器</a>
       <a href="#local" data-i18n="nav_local">本地</a>
       <a href="#install" data-i18n="nav_install">下载</a>
+      <a href="https://davidzhanghui.github.io/easy-series/" target="_blank" rel="noopener" data-i18n="nav_series">轻系列</a>
       <button class="lang-btn" id="lang-toggle" type="button" aria-label="Switch language">EN</button>
       <a class="gh" href="https://github.com/davidzhanghui/easylark" target="_blank" rel="noopener">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
@@ -596,46 +584,10 @@ cargo run --release" data-i18n="copy">复制</button>
   </div>
 </section>
 
-<section id="family">
-  <div class="wrap">
-    <div class="sec-head">
-      <div class="kicker">The Qing / Easy Series</div>
-      <h2 data-i18n="fam_h2">「轻系列」家族产品</h2>
-      <p data-i18n="fam_p">克制、本地优先、原生性能——一套把控制权留给用户的开源软件家族。</p>
-    </div>
-    <div class="fam-grid">
-      <a class="fam-card" href="https://github.com/davidzhanghui/easylib" target="_blank" rel="noopener">
-        <div class="fam-top"><b>EasyLib · 轻阅</b><span>iOS</span></div>
-        <p data-i18n="fam_easylib">零第三方 Swift 依赖的本地优先 iOS 电子书阅读与 AI 伴读工作区</p>
-      </a>
-      <a class="fam-card" href="https://github.com/davidzhanghui/easygame" target="_blank" rel="noopener">
-        <div class="fam-top"><b>EasyGame · 轻游</b><span>Web</span></div>
-        <p data-i18n="fam_easygame">零依赖纯前端 31 款经典小游戏合集，打开即玩</p>
-      </a>
-      <a class="fam-card" href="https://github.com/davidzhanghui/easyrss" target="_blank" rel="noopener">
-        <div class="fam-top"><b>EasyRSS · 轻订</b><span>Web</span></div>
-        <p data-i18n="fam_easyrss">纯前端、本地优先的 RSS / Atom 订阅阅读器</p>
-      </a>
-      <a class="fam-card" href="https://github.com/davidzhanghui/easymail" target="_blank" rel="noopener">
-        <div class="fam-top"><b>EasyMail · 轻邮</b><span>macOS</span></div>
-        <p data-i18n="fam_easymail">本地优先的多账号 macOS 邮件客户端与归档工具</p>
-      </a>
-      <a class="fam-card" href="https://github.com/davidzhanghui/easybar" target="_blank" rel="noopener">
-        <div class="fam-top"><b>EasyBar · 轻吧</b><span>macOS</span></div>
-        <p data-i18n="fam_easybar">轻量精致的 macOS 划词工具条与桌面伴侣</p>
-      </a>
-      <a class="fam-card current" href="#top">
-        <div class="fam-top"><b>EasyLark · 轻雀</b><span data-i18n="fam_cur">当前产品</span></div>
-        <p data-i18n="fam_easylark">纯本地块级文档编辑器，内置画板、草图、电子表格与多维表格</p>
-      </a>
-    </div>
-  </div>
-</section>
-
 <footer>
   <div class="wrap">
     <div class="f-brand"><img src="assets/app-icon.svg" alt=""><div><b>轻雀 EasyLark</b><span data-i18n="foot_tag">轻盈书写，灵雀成篇 · v2.8.1</span></div></div>
-    <p>MIT License · <a href="https://github.com/davidzhanghui/easylark" target="_blank" rel="noopener">GitHub</a> · <a href="https://github.com/davidzhanghui/easylark/blob/main/docs/FEATURES.md" target="_blank" rel="noopener" data-i18n="foot_feat">完整功能清单</a> · <a href="https://github.com/davidzhanghui/easylark/releases" target="_blank" rel="noopener">Releases</a></p>
+    <p>MIT License · <a href="https://github.com/davidzhanghui/easylark" target="_blank" rel="noopener">GitHub</a> · <a href="https://github.com/davidzhanghui/easylark/blob/main/docs/FEATURES.md" target="_blank" rel="noopener" data-i18n="foot_feat">完整功能清单</a> · <a href="https://github.com/davidzhanghui/easylark/releases" target="_blank" rel="noopener">Releases</a> · <a href="https://davidzhanghui.github.io/easy-series/" target="_blank" rel="noopener" data-i18n="foot_series">轻系列主页</a></p>
   </div>
 </footer>
 
@@ -744,7 +696,7 @@ cargo run --release" data-i18n="copy">复制</button>
   const I18N = {
     zh: {
       brand_short: '轻雀<span class="en">EasyLark</span>',
-      nav_sandbox: '体验', nav_film: '宣传片', nav_features: '能力', nav_editors: '编辑器', nav_local: '本地', nav_install: '下载',
+      nav_sandbox: '体验', nav_film: '宣传片', nav_features: '能力', nav_editors: '编辑器', nav_local: '本地', nav_install: '下载', nav_series: '轻系列',
       hero_kicker: 'Write light, let ideas take flight',
       hero_title: '轻盈书写，<br class="m">灵雀成篇。',
       hero_sub: '轻雀（EasyLark）是一款纯本地的块级文档编辑器。文档、流程图、画板、手绘草图、电子表格与多维表格融于一处，全部存在你 Mac 上的单个 SQLite 文件里。没有账号，没有云端。',
@@ -788,14 +740,11 @@ cargo run --release" data-i18n="copy">复制</button>
       dl_note: '发布包由 GitHub Actions 自动构建并附带 SHA-256 校验与 Ed25519 签名。首次打开如遇系统拦截，请在「系统设置 → 隐私与安全性」中放行。',
       dl_src_h: '从源码构建', dl_src_p: '需要 Rust 1.85+ 和 Xcode 命令行工具，不需要单独安装 Metal 工具链。', copy: '复制',
       dl_dir_note: '数据目录默认 <code>~/Stonebrook/</code>，可用环境变量 <code>STONEBROOK_DATA_DIR</code> 覆盖。',
-      fam_h2: '「轻系列」家族产品', fam_p: '克制、本地优先、原生性能——一套把控制权留给用户的开源软件家族。',
-      fam_easylib: '零第三方 Swift 依赖的本地优先 iOS 电子书阅读与 AI 伴读工作区', fam_easygame: '零依赖纯前端 31 款经典小游戏合集，打开即玩', fam_easyrss: '纯前端、本地优先的 RSS / Atom 订阅阅读器',
-      fam_easymail: '本地优先的多账号 macOS 邮件客户端与归档工具', fam_easybar: '轻量精致的 macOS 划词工具条与桌面伴侣', fam_easylark: '纯本地块级文档编辑器，内置画板、草图、电子表格与多维表格', fam_cur: '当前产品',
-      foot_tag: '轻盈书写，灵雀成篇 · v2.8.1', foot_feat: '完整功能清单'
+      foot_tag: '轻盈书写，灵雀成篇 · v2.8.1', foot_feat: '完整功能清单', foot_series: '轻系列主页'
     },
     en: {
       brand_short: 'EasyLark<span class="en">轻雀</span>',
-      nav_sandbox: 'Sandbox', nav_film: 'Film', nav_features: 'Features', nav_editors: 'Studios', nav_local: 'Local', nav_install: 'Download',
+      nav_sandbox: 'Sandbox', nav_film: 'Film', nav_features: 'Features', nav_editors: 'Studios', nav_local: 'Local', nav_install: 'Download', nav_series: 'Easy Series',
       hero_kicker: 'Write light, let ideas take flight',
       hero_title: 'Write light,<br class="m"> let ideas take flight.',
       hero_sub: 'EasyLark (轻雀) is a local-first block document editor for macOS. Documents, diagrams, boards, Excalidraw sketches, spreadsheets, and multi-view databases live in one local SQLite file. No accounts, no cloud.',
@@ -839,10 +788,7 @@ cargo run --release" data-i18n="copy">复制</button>
       dl_note: 'Built by GitHub Actions with SHA-256 checksums and Ed25519 signatures. Allow in System Settings → Privacy & Security if prompted on first launch.',
       dl_src_h: 'Build from Source', dl_src_p: 'Requires Rust 1.85+ and Xcode Command Line Tools. No separate Metal toolchain needed.', copy: 'Copy',
       dl_dir_note: 'Default data directory is <code>~/Stonebrook/</code> (override with <code>STONEBROOK_DATA_DIR</code>).',
-      fam_h2: 'The "Qing / Easy" Series', fam_p: 'Restrained, local-first, native-speed open source apps built around user ownership.',
-      fam_easylib: 'Zero-dependency local-first iOS e-book reader & AI companion', fam_easygame: '31 classic web mini-games built with pure HTML/CSS/JS', fam_easyrss: 'Pure frontend, local-first RSS & Atom subscription reader',
-      fam_easymail: 'Local-first multi-account macOS email client & archiver', fam_easybar: 'Lightweight macOS text-selection floating toolbar & companion', fam_easylark: 'Local-first block editor with boards, sketches, spreadsheets & databases', fam_cur: 'Current App',
-      foot_tag: 'Write light, let ideas take flight · v2.8.1', foot_feat: 'Feature List (ZH)'
+      foot_tag: 'Write light, let ideas take flight · v2.8.1', foot_feat: 'Feature List (ZH)', foot_series: 'Easy Series'
     }
   };
 
