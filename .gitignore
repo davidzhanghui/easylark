@@ -8,3 +8,4 @@ image.png
 __pycache__/
 .wrangler/
 .dev.vars
+.commandcode/
