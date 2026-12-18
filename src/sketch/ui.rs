@@ -269,7 +269,7 @@ impl SketchEditor {
                             .text_color(gpui::white())
                             .text_size(px(13.))
                             .hover(|s| s.opacity(0.9))
-                            .child("完成")
+                            .child(crate::i18n::tr("返回文档"))
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     ),
             )

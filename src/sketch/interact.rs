@@ -465,7 +465,7 @@ impl SketchEditor {
         } else if matches!(e.kind.as_str(), "embeddable" | "iframe") {
             // 官网文件里带来的嵌入网页：只保留数据，双击在浏览器打开
             if let Some(l) = e.link() {
-                cx.open_url(l);
+                crate::ui::open_external_url(l, cx);
             }
         } else if e.is_frame() {
             self.start_frame_name_edit(id, window, cx);

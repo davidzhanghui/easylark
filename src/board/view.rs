@@ -190,7 +190,7 @@ pub struct BoardPrefs {
 pub static PREFS: Mutex<BoardPrefs> = Mutex::new(BoardPrefs { grid: true, quick_create: true, show_size: false, precise_select: false, minimap: false });
 
 pub fn prefs() -> BoardPrefs {
-    *PREFS.lock().unwrap()
+    *PREFS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(super) enum Drag {
@@ -569,11 +569,31 @@ impl BoardEditor {
         self.view().inv(p)
     }
 
-    pub(super) fn snapshot(&mut self) {
-        self.undo.push_back(self.doc.clone());
-        if self.undo.len() > 200 {
-            self.undo.pop_front();
+    pub(super) fn push_undo_doc(&mut self, doc: BoardDoc) {
+        const UNDO_MAX_STEPS: usize = 200;
+        const UNDO_MAX_BYTES: usize = 128 * 1024 * 1024;
+        self.undo.push_back(doc);
+        let mut total: usize = self.undo.iter().map(|d| d.approx_bytes()).sum();
+        while self.undo.len() > 1 && (self.undo.len() > UNDO_MAX_STEPS || total > UNDO_MAX_BYTES) {
+            if let Some(dropped) = self.undo.pop_front() {
+                total = total.saturating_sub(dropped.approx_bytes());
+            }
         }
+    }
+
+    pub(super) fn push_redo_doc(&mut self, doc: BoardDoc) {
+        const REDO_MAX_BYTES: usize = 128 * 1024 * 1024;
+        self.redo.push(doc);
+        let mut total: usize = self.redo.iter().map(|d| d.approx_bytes()).sum();
+        while self.redo.len() > 1 && (self.redo.len() > 200 || total > REDO_MAX_BYTES) {
+            let dropped = self.redo.remove(0);
+            total = total.saturating_sub(dropped.approx_bytes());
+        }
+    }
+
+    pub(super) fn snapshot(&mut self) {
+        let cur = self.doc.clone();
+        self.push_undo_doc(cur);
         self.redo.clear();
     }
 
@@ -1425,13 +1445,13 @@ impl Render for BoardEditor {
             }))
             .on_action(cx.listener(|this, _: &BToolSection, _, cx| this.set_tool(Tool::Section(640., 360.), cx)))
             .on_action(cx.listener(|_, _: &BToggleGrid, _, cx| {
-                let mut p = PREFS.lock().unwrap();
+                let mut p = PREFS.lock().unwrap_or_else(|e| e.into_inner());
                 p.grid = !p.grid;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &BToggleQuick, _, cx| {
+            .on_action(cx.listener(move |this, _: &BToggleQuick, _, cx| {
                 {
-                    let mut p = PREFS.lock().unwrap();
+                    let mut p = PREFS.lock().unwrap_or_else(|e| e.into_inner());
                     p.quick_create = !p.quick_create;
                 }
                 let _ = this;

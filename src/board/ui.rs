@@ -598,7 +598,9 @@ impl BoardEditor {
                             cx.emit(BoardEvent::Insert);
                         })))
                     })
-                    .when(!self.preview, |d| d.child(text_btn("tb-cancel", "取消", false).on_click(cx.listener(|this, _, _, cx| this.request_cancel(cx)))))
+                    .when(!self.preview, |d| {
+                        d.child(text_btn("tb-cancel", crate::i18n::tr("取消"), false).on_click(cx.listener(|this, _, _, cx| this.request_cancel(cx))))
+                    })
                     .child(
                         div()
                             .id("tb-done")
@@ -613,7 +615,7 @@ impl BoardEditor {
                             .text_color(gpui::white())
                             .text_size(px(13.))
                             .hover(|s| s.opacity(0.9))
-                            .child("完成")
+                            .child(crate::i18n::tr("返回文档"))
                             .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     ),
             )
@@ -881,7 +883,7 @@ impl BoardEditor {
                 .child(btn("zb-in", "plus", "放大 ⌘=", false).on_click(cx.listener(|this, _, _, cx| this.zoom_step(1.25, cx))))
                 .child(div().w(px(1.)).h(px(16.)).mx(px(3.)).bg(t.border))
                 .child(btn("zb-map", "map", "小地图", p.minimap).on_click(cx.listener(|_, _, _, cx| {
-                    let mut p = PREFS.lock().unwrap();
+                    let mut p = PREFS.lock().unwrap_or_else(|e| e.into_inner());
                     p.minimap = !p.minimap;
                     cx.notify();
                 }))),

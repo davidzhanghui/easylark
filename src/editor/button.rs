@@ -183,7 +183,7 @@ impl Editor {
                         } else if url.trim().is_empty() {
                             this.open_button_edit(ix, false, window, cx);
                         } else {
-                            cx.open_url(&url);
+                            crate::ui::open_external_url(&url, cx);
                         }
                     }),
                 )

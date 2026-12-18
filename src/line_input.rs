@@ -78,6 +78,11 @@ impl LineInput {
         self.content.to_string()
     }
 
+    /// 是否正处于输入法组字（IME composition）中。
+    pub fn is_composing(&self) -> bool {
+        self.marked.is_some()
+    }
+
     pub fn set_text(&mut self, s: &str, cx: &mut Context<Self>) {
         self.content = s.to_string().into();
         self.selected = 0..s.len();
@@ -212,18 +217,30 @@ impl LineInput {
         }
     }
     fn submit(&mut self, _: &ISubmit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
         cx.emit(InputEvent::Submit { shift: false })
     }
     fn shift_submit(&mut self, _: &IShiftSubmit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
         cx.emit(InputEvent::Submit { shift: true })
     }
     fn cancel(&mut self, _: &ICancel, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(InputEvent::Cancel)
     }
     fn up(&mut self, _: &IUp, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
         cx.emit(InputEvent::Up)
     }
     fn down(&mut self, _: &IDown, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
         cx.emit(InputEvent::Down)
     }
 

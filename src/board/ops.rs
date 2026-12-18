@@ -249,7 +249,7 @@ impl BoardEditor {
                     rows.clone_from(orig);
                 }
             }
-            self.undo.push_back(before);
+            self.push_undo_doc(before);
             self.redo.clear();
         }
         // 空文本框不保留
@@ -388,7 +388,8 @@ impl BoardEditor {
     pub(super) fn do_undo(&mut self, _: &BUndo, _: &mut Window, cx: &mut Context<Self>) {
         self.finish_edit(cx);
         if let Some(d) = self.undo.pop_back() {
-            self.redo.push(std::mem::replace(&mut self.doc, d));
+            let cur = std::mem::replace(&mut self.doc, d);
+            self.push_redo_doc(cur);
             self.sel.retain(|id| self.doc.get(*id).is_some());
             self.commit(cx);
         }
@@ -397,7 +398,8 @@ impl BoardEditor {
     pub(super) fn do_redo(&mut self, _: &BRedo, _: &mut Window, cx: &mut Context<Self>) {
         self.finish_edit(cx);
         if let Some(d) = self.redo.pop() {
-            self.undo.push_back(std::mem::replace(&mut self.doc, d));
+            let cur = std::mem::replace(&mut self.doc, d);
+            self.push_undo_doc(cur);
             self.sel.retain(|id| self.doc.get(*id).is_some());
             self.commit(cx);
         }

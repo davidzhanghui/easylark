@@ -96,7 +96,7 @@ impl BaseEditor {
                                     .text_color(t.accent)
                                     .cursor_pointer()
                                     .child("打开")
-                                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
+                                    .on_click(cx.listener(move |_, _, _, cx| crate::ui::open_external_url(&url, cx))),
                             )
                         })
                         .into_any_element()

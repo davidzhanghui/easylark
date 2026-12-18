@@ -23,11 +23,22 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "::error::Tag version ($TAG_VER) != Cargo.toml version ($PKG_VER)"
+            exit 1
+          fi
+
       - name: fmt / clippy / test
         run: scripts/check.sh
 
   build:
     needs: check
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -141,12 +152,15 @@ jobs:
             echo "::error::Missing RELEASE_SIGNING_KEY secret"
             exit 1
           fi
-          printf '%s\n' "$RELEASE_SIGNING_KEY" > /tmp/release-signing.pem
-          chmod 600 /tmp/release-signing.pem
-          openssl pkeyutl -sign -inkey /tmp/release-signing.pem -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
-          openssl pkey -in /tmp/release-signing.pem -pubout -out /tmp/release-signing.pub.pem
-          openssl pkeyutl -verify -pubin -inkey /tmp/release-signing.pub.pem -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
-          rm -f /tmp/release-signing.pem /tmp/release-signing.pub.pem
+          KEY_PRIV="$RUNNER_TEMP/release-signing.pem"
+          KEY_PUB="$RUNNER_TEMP/release-signing.pub.pem"
+          trap 'rm -f "$KEY_PRIV" "$KEY_PUB"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$KEY_PRIV"
+          chmod 600 "$KEY_PRIV"
+          openssl pkeyutl -sign -inkey "$KEY_PRIV" -rawin -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+          openssl pkey -in "$KEY_PRIV" -pubout -out "$KEY_PUB"
+          openssl pkeyutl -verify -pubin -inkey "$KEY_PUB" -rawin -in SHA256SUMS.txt -sigfile SHA256SUMS.txt.sig
+          rm -f "$KEY_PRIV" "$KEY_PUB"
 
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:

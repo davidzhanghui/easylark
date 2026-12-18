@@ -60,10 +60,11 @@ fn rotated_path(path: &str, rot: u8, cx: &mut App) -> Option<PathBuf> {
                     return true;
                 }
                 std::fs::create_dir_all(dst.parent().unwrap_or(Path::new("."))).ok();
-                // sips 按顺时针角度旋转
-                std::process::Command::new("sips")
+                // sips 按顺时针角度旋转；canonicalize 后必然以 '/' 开头，不会与选项 '-' 冲突
+                let Ok(canon_src) = Path::new(&src).canonicalize() else { return false };
+                std::process::Command::new("/usr/bin/sips")
                     .args(["-r", &((4 - rot as u32) * 90).to_string()])
-                    .arg(&src)
+                    .arg(&canon_src)
                     .arg("--out")
                     .arg(&dst)
                     .stdout(std::process::Stdio::null())

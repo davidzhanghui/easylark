@@ -67,10 +67,17 @@ objc2::define_class!(
             let main = unsafe { action.targetFrame() }.is_none_or(|f| unsafe { f.isMainFrame() });
             let url = unsafe { action.request() }.URL();
             let scheme = url.as_ref().and_then(|u| u.scheme()).map(|s| s.to_string().to_lowercase()).unwrap_or_default();
-            let decision = if !main || self.ivars().allow_remote || nav_allowed_locally(&scheme) {
+            let decision = if self.ivars().allow_remote {
+                let u = url.as_ref().and_then(|x| x.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
+                if is_safe_remote_nav(&scheme, &u) {
+                    P::Allow
+                } else {
+                    P::Cancel
+                }
+            } else if nav_allowed_locally(&scheme) {
                 P::Allow
             } else {
-                if unsafe { action.navigationType() } == WKNavigationType::LinkActivated && matches!(scheme.as_str(), "http" | "https" | "mailto") {
+                if main && unsafe { action.navigationType() } == WKNavigationType::LinkActivated && matches!(scheme.as_str(), "http" | "https" | "mailto") {
                     if let Some(u) = &url {
                         objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(u);
                     }
@@ -89,9 +96,29 @@ impl NavGuard {
     }
 }
 
-/// 主框架可以导航到的本地地址。
+/// 主框架与子框架可以导航到的本地地址。
 fn nav_allowed_locally(scheme: &str) -> bool {
     matches!(scheme, "file" | "about" | "data" | "blob" | "applewebdata" | "")
+}
+
+/// 离屏抓图视图的非阻塞 URL 校验：禁止 file://、自定义协议、回环与字面内网 IP（仅放行 http/https 公网或初始 about）。
+fn is_safe_remote_nav(scheme: &str, url: &str) -> bool {
+    if matches!(scheme, "about" | "") {
+        return true;
+    }
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else { return false };
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => crate::linkcard::public_ip(std::net::IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => crate::linkcard::public_ip(std::net::IpAddr::V6(ip)),
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            !(d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local") || d.ends_with(".internal"))
+        }
+        None => false,
+    }
 }
 
 /// 渲染选项。
@@ -423,12 +450,19 @@ pub fn cache_dir() -> PathBuf {
 }
 
 pub fn hash_key(parts: &[&str]) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
     for p in parts {
-        p.hash(&mut h);
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p.as_bytes());
     }
-    format!("{:016x}", h.finish())
+    let digest = h.finalize();
+    let mut out = String::with_capacity(32);
+    for b in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 // ───────────────────────────── 实时 WebView（HTML 块交互模式）─────────────────────────────
@@ -444,6 +478,8 @@ pub enum LiveSrc {
     Source { page: String, scripts: bool },
     /// 上传的整页 HTML 文件；network=false 时注入 CSP 禁止外部请求
     File { path: PathBuf, network: bool },
+    /// 本地 PDF 文件：禁用 JS 并仅授予该单文件读权限
+    Pdf { path: PathBuf },
     /// 本地生成的播放页（webm 等）：以文件 URL 加载，允许读取 root 目录（页面与媒体文件的共同上级）
     Media { page: PathBuf, root: PathBuf },
     /// 系统 Quick Look 预览（Office / iWork 等）：原生 QLPreviewView，可滚动翻页
@@ -454,6 +490,7 @@ impl LiveSrc {
     fn scripts(&self) -> bool {
         match self {
             LiveSrc::Source { scripts, .. } => *scripts,
+            LiveSrc::Pdf { .. } => false,
             _ => true,
         }
     }
@@ -496,6 +533,10 @@ pub fn show_live(window: &gpui::Window, block_id: u64, src: &LiveSrc, bounds: gp
                     v.loadHTMLString_baseURL(&NSString::from_str(page), None);
                 },
                 LiveSrc::File { path, network } => load_file(&v, path, *network),
+                LiveSrc::Pdf { path } => unsafe {
+                    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+                    v.loadFileURL_allowingReadAccessToURL(&url, &url);
+                },
                 LiveSrc::Media { page, root } => unsafe {
                     let url = NSURL::fileURLWithPath(&NSString::from_str(&page.to_string_lossy()));
                     let root = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&root.to_string_lossy()), true);
@@ -512,6 +553,24 @@ pub fn show_live(window: &gpui::Window, block_id: u64, src: &LiveSrc, bounds: gp
     });
 }
 
+const MAX_HTML_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const OFFLINE_CSP_META: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: file:; style-src 'unsafe-inline'; font-src data:; script-src 'unsafe-inline';\">";
+
+/// 将离线 CSP `<meta>` 注入 HTML 头部（紧跟可选 BOM / 空白与 `<!doctype ...>` 之后）。
+/// 不依赖 `<head>` 字符串查找，既防止 `<!-- <head> -->` 注释绕过，也避免 Unicode 大小写长度变化导致的切片 Panic。
+pub(crate) fn inject_csp(html: &str) -> String {
+    let trimmed = html.strip_prefix('\u{feff}').unwrap_or(html);
+    let ws = trimmed.len() - trimmed.trim_start().len();
+    let rest = &trimmed[ws..];
+    if rest.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("<!doctype")) {
+        if let Some(gt) = rest.find('>') {
+            let split = (html.len() - trimmed.len()) + ws + gt + 1;
+            return format!("{}{OFFLINE_CSP_META}{}", &html[..split], &html[split..]);
+        }
+    }
+    format!("{OFFLINE_CSP_META}{html}")
+}
+
 /// 加载上传的 HTML 文件。联网：以文件 URL 加载（相对路径资源可读）；不联网：读入内容并注入 CSP。
 fn load_file(view: &WKWebView, path: &Path, network: bool) {
     let dir = path.parent().unwrap_or(Path::new("/"));
@@ -521,11 +580,12 @@ fn load_file(view: &WKWebView, path: &Path, network: bool) {
             let dir_url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
             view.loadFileURL_allowingReadAccessToURL(&url, &dir_url);
         } else {
-            let html = String::from_utf8_lossy(&std::fs::read(path).unwrap_or_default()).to_string();
-            let csp = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: file:; style-src 'unsafe-inline'; font-src data:; script-src 'unsafe-inline';\">";
-            let html = match html.to_lowercase().find("<head").and_then(|i| html[i..].find('>').map(|j| i + j + 1)) {
-                Some(at) => format!("{}{csp}{}", &html[..at], &html[at..]),
-                None => format!("{csp}{html}"),
+            let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let html = if len > MAX_HTML_FILE_BYTES {
+                "<p>文件过大，已取消预览</p>".to_string()
+            } else {
+                let raw = std::fs::read(path).unwrap_or_default();
+                inject_csp(&String::from_utf8_lossy(&raw))
             };
             let base = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true);
             view.loadHTMLString_baseURL(&NSString::from_str(&html), Some(&base));
@@ -751,4 +811,39 @@ async fn render_file(cx: &AsyncApp, path: &Path, network: bool, width: f64, max_
         view.loadHTMLString_baseURL(&NSString::from_str("<html></html>"), None);
     }
     snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inject_csp_places_meta_before_comments_and_handles_unicode() {
+        let html = "  \u{feff}<!DOCTYPE html>\n<!-- <head> --><head><title>İK</title></head>";
+        let out = inject_csp(html);
+        let csp_pos = out.find("Content-Security-Policy").unwrap();
+        let comment_pos = out.find("<!-- <head> -->").unwrap();
+        assert!(csp_pos < comment_pos, "CSP 必须放在注释 <head> 之前");
+        assert!(out.contains("İK"));
+        assert!(inject_csp("<p>hello</p>").starts_with("<meta http-equiv=\"Content-Security-Policy\""));
+    }
+
+    #[test]
+    fn remote_nav_blocks_file_and_private_hosts() {
+        assert!(is_safe_remote_nav("https", "https://example.com/a"));
+        assert!(is_safe_remote_nav("about", "about:blank"));
+        assert!(!is_safe_remote_nav("file", "file:///etc/passwd"));
+        assert!(!is_safe_remote_nav("http", "http://127.0.0.1:8080/"));
+        assert!(!is_safe_remote_nav("http", "http://localhost/admin"));
+        assert!(!is_safe_remote_nav("http", "http://169.254.169.254/latest"));
+        assert!(!is_safe_remote_nav("javascript", "javascript:alert(1)"));
+    }
+
+    #[test]
+    fn hash_key_is_stable_32_hex() {
+        let k = hash_key(&["a", "b"]);
+        assert_eq!(k.len(), 32);
+        assert_eq!(k, hash_key(&["a", "b"]));
+        assert_ne!(k, hash_key(&["ab", ""]));
+    }
 }

@@ -360,7 +360,7 @@ impl SketchEditor {
             cx.notify();
             return;
         }
-        cx.open_url(&normalize_link(link));
+        crate::ui::open_external_url(&normalize_link(link), cx);
     }
 
     /// 某点上最上层元素的链接（查看模式点击用；锁定的也算，绑定文字算它的容器）

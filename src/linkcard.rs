@@ -86,10 +86,19 @@ fn start_fetch(url: &str, cx: &mut App) {
         // 没有封面图：用离屏 WebView 打开网页截取首屏
         if let Some(c) = card.as_mut() {
             if c.image.is_empty() {
-                if let Some(snap) = crate::webview::snapshot_url(cx, &url).await {
-                    let path = crate::store::data_dir().join("assets").join(format!("card-{}.png", crate::webview::hash_key(&[&url])));
-                    if std::fs::write(&path, &snap.png).is_ok() {
-                        c.image = path.to_string_lossy().to_string();
+                let is_pub = cx
+                    .background_executor()
+                    .spawn({
+                        let u = url.clone();
+                        async move { is_public_http(&u) }
+                    })
+                    .await;
+                if is_pub {
+                    if let Some(snap) = crate::webview::snapshot_url(cx, &url).await {
+                        let path = crate::store::data_dir().join("assets").join(format!("card-{}.png", crate::webview::hash_key(&[&url])));
+                        if crate::store::write_atomic(&path, &snap.png).is_ok() {
+                            c.image = path.to_string_lossy().to_string();
+                        }
                     }
                 }
             }
@@ -143,15 +152,6 @@ fn proxy() -> Option<ureq::Proxy> {
     url.as_deref().and_then(|u| ureq::Proxy::new(u).ok())
 }
 
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .proxy(proxy())
-        .timeout_global(Some(Duration::from_secs(8)))
-        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15")
-        .build()
-        .new_agent()
-}
-
 /// 大文件下载用的连接（应用更新）：只限制连接与首包超时，不限制总时长；走与网页卡片相同的代理设置。
 pub(crate) fn agent_with_timeout(secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
@@ -161,13 +161,6 @@ pub(crate) fn agent_with_timeout(secs: u64) -> ureq::Agent {
         .user_agent(concat!("EasyLark/", env!("CARGO_PKG_VERSION")))
         .build()
         .new_agent()
-}
-
-fn get_bytes(url: &str, limit: u64) -> Option<(Vec<u8>, String)> {
-    let mut resp = agent().get(url).call().ok()?;
-    let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
-    let bytes = resp.body_mut().with_config().limit(limit).read_to_vec().ok()?;
-    Some((bytes, ctype))
 }
 
 fn decode_html(bytes: &[u8], ctype: &str) -> String {
@@ -217,7 +210,7 @@ pub fn is_public_http(u: &str) -> bool {
     }
 }
 
-fn public_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn public_ip(ip: std::net::IpAddr) -> bool {
     use std::net::IpAddr;
     match ip {
         IpAddr::V4(v) => {
@@ -238,7 +231,15 @@ fn public_ip(ip: std::net::IpAddr) -> bool {
                 return public_ip(IpAddr::V4(v4));
             }
             let s = v.segments();
-            !(v.is_loopback() || v.is_unspecified() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xff00) == 0xff00)
+            !(v.is_loopback()
+                || v.is_unspecified()
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                || (s[0] & 0xff00) == 0xff00
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] <= 1 && (s[2] == 1 || (s[3] == 0 && s[4] == 0 && s[5] == 0)))
+                || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+                || (s[0] == 0x2001 && s[1] == 0x0db8))
         }
     }
 }
@@ -309,7 +310,7 @@ fn download(url: &str, dir: &std::path::Path, prefix: &str) -> String {
 
 /// 在后台线程执行：抓取网页并解析元数据。
 pub fn fetch(url: &str, assets: &std::path::Path) -> Option<Card> {
-    let (bytes, ctype) = get_bytes(url, 2 * 1024 * 1024)?;
+    let (bytes, ctype) = get_public_bytes(url, 2 * 1024 * 1024)?;
     if !ctype.is_empty() && !ctype.contains("html") {
         // 直接是图片 / PDF 等资源
         return Some(Card {
@@ -380,6 +381,9 @@ mod tests {
             "http://[::1]/",
             "http://[fd00::1]/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://[2001:db8::1]/",
+            "http://[100::1]/",
             "file:///etc/passwd",
             "ftp://example.com/",
         ] {

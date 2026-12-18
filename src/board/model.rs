@@ -801,6 +801,30 @@ impl BoardDoc {
         BoardDoc { els: vec![], next_id: 1, rough: false, flow }
     }
 
+    /// 估算内存占用（用于撤销历史字节预算上限）。
+    pub fn approx_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>() + self.els.capacity() * std::mem::size_of::<El>();
+        for e in &self.els {
+            total += e.text.capacity() + e.via.capacity() * std::mem::size_of::<[f32; 2]>();
+            for r in &e.rows {
+                total += std::mem::size_of::<String>() + r.capacity();
+            }
+            match &e.kind {
+                ElKind::Pen { pts } => total += pts.capacity() * std::mem::size_of::<[f32; 3]>(),
+                ElKind::Path { segs } => total += segs.capacity() * std::mem::size_of::<PathSeg>(),
+                ElKind::Image { path } | ElKind::Icon { name: path } => total += path.capacity(),
+                ElKind::Table { cols, rows, cells, fills, fmts, .. } => {
+                    total += (cols.capacity() + rows.capacity()) * 4
+                        + fills.capacity() * 4
+                        + fmts.capacity() * std::mem::size_of::<CellFmt>()
+                        + cells.iter().map(|c| std::mem::size_of::<String>() + c.capacity()).sum::<usize>();
+                }
+                _ => {}
+            }
+        }
+        total
+    }
+
     pub fn alloc_id(&mut self) -> u64 {
         let id = self.next_id.max(1);
         self.next_id = id + 1;

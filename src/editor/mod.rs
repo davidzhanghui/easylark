@@ -58,6 +58,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -532,6 +533,10 @@ pub struct Editor {
     pub find: Option<FindState>,
     pub show_perf: bool,
     dirty: bool,
+    /// 最近一次已入队保存的 `version`，以及写线程实际提交确认的 `committed_rev` / 失败状态
+    saved_rev: u64,
+    committed_rev: Arc<AtomicU64>,
+    save_failed: Arc<AtomicBool>,
     /// 标题下展示的创建 / 最后修改时间（毫秒），来自 docs 表；库里没有这篇文档时都取当前时间
     doc_times: (i64, i64),
     save_task: Option<Task<()>>,
@@ -614,6 +619,9 @@ impl Editor {
             find: None,
             show_perf: false,
             dirty: false,
+            saved_rev: 0,
+            committed_rev: Arc::new(AtomicU64::new(0)),
+            save_failed: Arc::new(AtomicBool::new(false)),
             doc_times,
             save_task: None,
             _blink: blink,
@@ -648,6 +656,10 @@ impl Editor {
         let now = crate::store::now_ms();
         self.doc_times = self.store.times(&self.doc_id).unwrap_or((now, now));
         self.content = content;
+        self.saved_rev = 0;
+        self.committed_rev = Arc::new(AtomicU64::new(0));
+        self.save_failed = Arc::new(AtomicBool::new(false));
+        self.dirty = false;
         self.pull_sync();
         let n = self.content.blocks.len();
         self.version += 1;
@@ -953,17 +965,27 @@ impl Editor {
         if !self.dirty {
             return;
         }
+        if self.store.is_doc_blocked(&self.doc_id) {
+            return;
+        }
+        let rev = self.version;
+        self.saved_rev = rev;
         self.dirty = false;
         self.save_task = None;
+        self.save_failed.store(false, Ordering::Release);
         self.push_sync();
         self.flush_stats();
-        self.store.save(&self.doc_id, &self.content);
+        self.store.save_with_ack(&self.doc_id, &self.content, rev, self.committed_rev.clone(), self.save_failed.clone());
         // 写库同步刷新「最后修改」时间，标题下的元信息不必等下次打开文档
         self.doc_times.1 = crate::store::now_ms();
     }
 
     pub fn is_saved(&self) -> bool {
-        !self.dirty
+        !self.dirty && !self.save_failed.load(Ordering::Acquire) && self.committed_rev.load(Ordering::Acquire) >= self.saved_rev
+    }
+
+    pub fn save_has_failed(&self) -> bool {
+        self.save_failed.load(Ordering::Acquire)
     }
 
     // ───────────── 光标设置 ─────────────
@@ -1312,7 +1334,7 @@ impl Editor {
             return (0., 0., 0.);
         }
         let mut v: Vec<f32> = self.caches.frame_times.iter().copied().collect();
-        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v.sort_by(f32::total_cmp);
         let med = v[v.len() / 2];
         let p95 = v[((v.len() as f32 * 0.95) as usize).min(v.len() - 1)];
         let max = *v.last().unwrap();

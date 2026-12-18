@@ -270,7 +270,7 @@ impl SheetEditor {
         }
         if let Some(url) = self.cell_link(cell.r, cell.c) {
             if cmd {
-                cx.open_url(&url);
+                crate::ui::open_external_url(&url, cx);
                 return true;
             }
             if clicks == 1 {
@@ -1035,7 +1035,7 @@ impl SheetEditor {
                             .text_color(t.link)
                             .cursor_pointer()
                             .child(url)
-                            .on_click(move |_, _, cx| cx.open_url(&u2)),
+                            .on_click(move |_, _, cx| crate::ui::open_external_url(&u2, cx)),
                     )
                     .child(div().w(px(12.)))
                     .child(Self::ib("lk-edit", "pencil", "编辑链接", false, t).on_click(cx.listener(move |this, _, w, cx| this.open_link_edit(cell, w, cx))))

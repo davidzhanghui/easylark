@@ -146,6 +146,15 @@ fn valid_version(v: &str) -> bool {
     !v.is_empty() && v.len() <= 64 && !v.starts_with('.') && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+/// 本机架构对应的官方安装包文件名。
+fn expected_zip_name(version: &str) -> String {
+    format!("EasyLark-{version}-{}.app.zip", arch())
+}
+
+fn is_https_url(u: &str) -> bool {
+    url::Url::parse(u).is_ok_and(|x| x.scheme() == "https")
+}
+
 /// 从 GitHub API 的 release JSON 里取出本机要用的产物。
 fn parse_release(v: &serde_json::Value) -> Result<Release> {
     let tag = v["tag_name"].as_str().ok_or_else(|| anyhow!("发布信息缺少版本号"))?;
@@ -159,20 +168,19 @@ fn parse_release(v: &serde_json::Value) -> Result<Release> {
             (a["name"].as_str().unwrap_or("").to_string(), a["browser_download_url"].as_str().unwrap_or("").to_string(), a["size"].as_u64().unwrap_or(0))
         })
     };
-    let suffix = format!("-{}.app.zip", arch());
-    let (zip_name, zip_url, size) = find(&|n| n.ends_with(&suffix)).ok_or_else(|| anyhow!("新版本 {version} 没有本机（{}）的安装包", arch()))?;
+    let want_zip = expected_zip_name(&version);
+    let (zip_name, zip_url, size) = find(&|n| n == want_zip).ok_or_else(|| anyhow!("新版本 {version} 没有本机（{}）的安装包", arch()))?;
+    if !is_https_url(&zip_url) {
+        bail!("更新包下载地址必须使用 HTTPS");
+    }
     let sums_url = find(&|n| n == "SHA256SUMS.txt").map(|x| x.1);
     let sig_url = find(&|n| n == "SHA256SUMS.txt.sig").map(|x| x.1);
-    Ok(Release {
-        version,
-        notes: v["body"].as_str().unwrap_or("").to_string(),
-        page: v["html_url"].as_str().unwrap_or("").to_string(),
-        zip_name,
-        zip_url,
-        sums_url,
-        sig_url,
-        size,
-    })
+    if sums_url.as_deref().is_some_and(|u| !is_https_url(u)) || sig_url.as_deref().is_some_and(|u| !is_https_url(u)) {
+        bail!("校验文件下载地址必须使用 HTTPS");
+    }
+    let page = v["html_url"].as_str().unwrap_or("").to_string();
+    let page = if is_https_url(&page) { page } else { String::new() };
+    Ok(Release { version, notes: v["body"].as_str().unwrap_or("").to_string(), page, zip_name, zip_url, sums_url, sig_url, size })
 }
 
 fn get(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
@@ -246,8 +254,14 @@ pub fn download(rel: &Release) -> Result<PathBuf> {
     if !valid_version(&rel.version) {
         bail!("版本号不合法：{}", rel.version);
     }
+    if rel.zip_name != expected_zip_name(&rel.version) {
+        bail!("安装包名称与版本号不匹配：{}", rel.zip_name);
+    }
     let sums_url = rel.sums_url.as_ref().ok_or_else(|| anyhow!("发布里没有校验文件 SHA256SUMS.txt，为安全起见不安装"))?;
     let sig_url = rel.sig_url.as_ref().ok_or_else(|| anyhow!("发布里没有签名文件 SHA256SUMS.txt.sig，为安全起见不安装"))?;
+    if !is_https_url(sums_url) || !is_https_url(sig_url) || !is_https_url(&rel.zip_url) {
+        bail!("更新下载地址必须使用 HTTPS");
+    }
     let mut sums_resp = get(sums_url)?;
     let sums_bytes = sums_resp.body_mut().with_config().limit(1024 * 1024).read_to_vec()?;
     let mut sig_resp = get(sig_url)?;
@@ -305,6 +319,14 @@ pub fn download(rel: &Release) -> Result<PathBuf> {
         .find(|p| p.extension().is_some_and(|e| e == "app"))
         .ok_or_else(|| anyhow!("安装包里没有 .app"))?;
     let _ = std::fs::remove_file(&zip);
+    if bundle_version(&app).as_deref() != Some(rel.version.as_str()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        bail!("安装包内应用版本与发布版本号（{}）不一致，已丢弃", rel.version);
+    }
+    if let Err(e) = verify_bundle_signature(&app) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
     Ok(app)
 }
 
@@ -328,44 +350,107 @@ while kill -0 "$pid" 2>/dev/null; do
   sleep 0.2; i=$((i+1))
   [ "$i" -gt 300 ] && fail "等待旧版本退出超时（60 秒）"
 done
-rm -rf "$bak"
-mv "$dst" "$bak" || fail "没有权限替换 $dst"
-if mv "$new" "$dst"; then
-  xattr -cr "$dst" 2>/dev/null
-  rm -rf "$stage"
-  rm -f "$mark"
+rm -rf -- "$bak"
+mv -- "$dst" "$bak" || fail "没有权限替换 $dst"
+if mv -- "$new" "$dst"; then
+  xattr -cr -- "$dst" 2>/dev/null
+  rm -rf -- "$stage"
+  rm -f -- "$mark"
   printf '%s 已更新到新版本\n' "$(date '+%Y-%m-%d %H:%M:%S')" >>"$log"
 else
-  mv "$bak" "$dst" || fail "新版本替换失败，且恢复旧版本失败，请从官网重新下载安装"
+  mv -- "$bak" "$dst" || fail "新版本替换失败，且恢复旧版本失败，请从官网重新下载安装"
   fail "新版本替换失败，已恢复旧版本"
 fi
-[ "$relaunch" = "1" ] && open "$dst"
+[ "$relaunch" = "1" ] && open -- "$dst"
 exit 0
 "#;
+
+/// 严格按版本号推导暂存 `.app` 路径，拒绝符号链接和目录穿越。
+fn resolve_staged_app(version: &str) -> Option<PathBuf> {
+    if !valid_version(version) {
+        return None;
+    }
+    let root = updates_dir().canonicalize().ok()?;
+    let ver_dir = updates_dir().join(version);
+    if std::fs::symlink_metadata(&ver_dir).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let app_dir = ver_dir.join("app");
+    if std::fs::symlink_metadata(&app_dir).ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let canon_app_dir = app_dir.canonicalize().ok()?;
+    if !canon_app_dir.starts_with(&root) {
+        return None;
+    }
+    for entry in std::fs::read_dir(&canon_app_dir).ok()?.flatten() {
+        let p = entry.path();
+        if p.extension().is_some_and(|e| e == "app") && !entry.file_type().ok()?.is_symlink() {
+            let canon = p.canonicalize().ok()?;
+            if canon.starts_with(&canon_app_dir) {
+                return Some(canon);
+            }
+        }
+    }
+    None
+}
+
+/// 校验下载/待安装 `.app` 的 macOS 代码签名：必须通过 `--verify --deep --strict`，且绑定 `com.shulan.easylark` 标识；
+/// 若当前运行中的 `.app` 绑定了固定证书（无 `cdhash`），新版本也必须匹配同一签名要求。
+fn verify_bundle_signature(app: &Path) -> Result<()> {
+    let st =
+        std::process::Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict", "--"]).arg(app).status().context("无法执行 codesign 校验")?;
+    if !st.success() {
+        bail!("安装包代码签名校验失败");
+    }
+    let req_out = std::process::Command::new("/usr/bin/codesign").args(["-d", "-r", "-", "--"]).arg(app).output().context("无法读取安装包签名要求")?;
+    let req = String::from_utf8_lossy(&req_out.stderr).to_string() + &String::from_utf8_lossy(&req_out.stdout);
+    if !req.contains("identifier \"com.shulan.easylark\"") {
+        bail!("安装包签名标识不匹配");
+    }
+    if let Some(cur) = current_bundle() {
+        if let Ok(cur_out) = std::process::Command::new("/usr/bin/codesign").args(["-d", "-r", "-", "--"]).arg(&cur).output() {
+            let cur_req = String::from_utf8_lossy(&cur_out.stderr).to_string() + &String::from_utf8_lossy(&cur_out.stdout);
+            if !cur_req.contains("cdhash") && cur_req.trim() != req.trim() {
+                bail!("安装包签名证书与当前应用不一致");
+            }
+        }
+    }
+    Ok(())
+}
 
 /// 安排安装：启动一个脱离本进程的脚本，等本进程退出后替换 `.app`。调用方随后应正常退出应用。
 pub fn schedule_install(app: &Path, relaunch: bool) -> Result<()> {
     let dst = current_bundle().ok_or_else(|| anyhow!("当前不是从 .app 启动（开发模式），请在访达里手动替换：{}", app.display()))?;
+    let root = updates_dir();
+    std::fs::create_dir_all(&root)?;
+    let canon_root = root.canonicalize().context("更新目录不可用")?;
+    let canon_app = app.canonicalize().context("待安装应用不存在")?;
+    if !canon_app.starts_with(&canon_root) || canon_app.extension().is_none_or(|e| e != "app") {
+        bail!("更新包路径超出 updates 目录：{}", app.display());
+    }
+    let stage = canon_app.parent().and_then(Path::parent).ok_or_else(|| anyhow!("更新包的暂存目录不对：{}", app.display()))?;
+    if stage == canon_root || stage.parent() != Some(canon_root.as_path()) {
+        bail!("更新包的暂存目录层级非法：{}", stage.display());
+    }
+    verify_bundle_signature(&canon_app)?;
     let parent = dst.parent().ok_or_else(|| anyhow!("找不到应用所在目录"))?;
     let probe = parent.join(format!(".stonebrook-update-{}", std::process::id()));
     std::fs::write(&probe, b"").map_err(|_| anyhow!("没有写入 {} 的权限，请手动安装：{}", parent.display(), app.display()))?;
     let _ = std::fs::remove_file(&probe);
-    let stage = app.parent().and_then(Path::parent).ok_or_else(|| anyhow!("更新包的暂存目录不对：{}", app.display()))?;
-    let root = updates_dir();
-    std::fs::create_dir_all(&root)?;
-    let bak = root.join("previous.app");
+    let bak = canon_root.join("previous.app");
     std::process::Command::new("/bin/sh")
         .arg("-c")
         .arg(INSTALL_SH)
         .arg("stonebrook-update")
         .arg(std::process::id().to_string())
-        .arg(app)
+        .arg(&canon_app)
         .arg(&dst)
         .arg(&bak)
         .arg(if relaunch { "1" } else { "0" })
         .arg(stage)
-        .arg(root.join("install.log"))
-        .arg(root.join("install-failed"))
+        .arg(canon_root.join("install.log"))
+        .arg(canon_root.join("install-failed"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -465,7 +550,7 @@ pub fn init(store: &crate::store::Store) {
 
 /// 启动时调用：开了自动更新、允许联网、距上次检查超过 6 小时且不在退避期，就后台检查并下载。
 pub fn auto_check(store: &crate::store::Store) {
-    if !auto_enabled(store) || !crate::settings::network() || std::env::var_os("STONEBROOK_SCRIPT").is_some() {
+    if !auto_enabled(store) || !crate::settings::network() || (cfg!(feature = "dev") && std::env::var_os("STONEBROOK_SCRIPT").is_some()) {
         return;
     }
     if matches!(state(), State::Ready { .. }) {
@@ -512,16 +597,20 @@ fn pending() -> Option<(Release, PathBuf)> {
 }
 
 fn restore_pending() {
-    let Some((rel, app)) = pending() else { return };
+    let Some((rel, _stored_app)) = pending() else { return };
     let skipped = crate::store::global().and_then(|s| s.get_kv(KV_SKIPPED)).unwrap_or_default();
+    let app = resolve_staged_app(&rel.version);
     let valid = skipped != rel.version
         && newer(&rel.version, current_version())
-        && app.starts_with(updates_dir())
-        && app.extension().is_some_and(|e| e == "app")
-        && bundle_version(&app).as_deref() == Some(rel.version.as_str());
+        && rel.zip_name == expected_zip_name(&rel.version)
+        && app.as_ref().is_some_and(|p| bundle_version(p).as_deref() == Some(rel.version.as_str()) && verify_bundle_signature(p).is_ok());
     if valid {
-        set(State::Ready { release: rel, app });
-    } else if let Some(s) = crate::store::global() {
+        if let Some(app) = app {
+            set(State::Ready { release: rel, app });
+            return;
+        }
+    }
+    if let Some(s) = crate::store::global() {
         s.set_kv(KV_PENDING, "");
     }
 }
@@ -830,5 +919,45 @@ mod tests {
 
         // 签名长度不对必须拒签
         assert!(verify_sums_signature(msg, &sig[..63]).is_err());
+    }
+
+    #[test]
+    fn parse_release_rejects_version_mismatch_and_non_https() {
+        let mismatch = serde_json::json!({
+            "tag_name": "v9.0.0",
+            "assets": [
+                {"name": format!("EasyLark-1.0.0-{}.app.zip", arch()), "browser_download_url": "https://x/old.zip"}
+            ]
+        });
+        assert!(parse_release(&mismatch).is_err());
+
+        let http_zip = serde_json::json!({
+            "tag_name": "v9.0.0",
+            "assets": [
+                {"name": format!("EasyLark-9.0.0-{}.app.zip", arch()), "browser_download_url": "http://x/a.zip"}
+            ]
+        });
+        assert!(parse_release(&http_zip).is_err());
+    }
+
+    #[test]
+    fn resolve_staged_app_rejects_symlinks_and_outside_dirs() {
+        let _env = crate::store::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os(crate::store::DATA_DIR_ENV);
+        let root = std::env::temp_dir().join(format!("sb-upd-resolve-{}", crate::store::new_uuid()));
+        std::env::set_var(crate::store::DATA_DIR_ENV, &root);
+        let app_dir = updates_dir().join("9.0.0/app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        let evil = root.join("evil.app");
+        std::fs::create_dir_all(&evil).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&evil, app_dir.join("轻雀.app")).unwrap();
+        assert!(resolve_staged_app("9.0.0").is_none());
+        assert!(resolve_staged_app("../evil").is_none());
+        match old {
+            Some(v) => std::env::set_var(crate::store::DATA_DIR_ENV, v),
+            None => std::env::remove_var(crate::store::DATA_DIR_ENV),
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

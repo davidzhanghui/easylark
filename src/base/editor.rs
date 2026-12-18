@@ -257,7 +257,7 @@ pub struct BaseEditor {
     pub(super) toast: Option<(String, usize)>,
     toast_seq: usize,
     pub(super) sidebar: bool,
-    pub(super) rows_cache: Option<((u64, String, String, String), Rc<Vec<String>>)>,
+    pub(super) rows_cache: Option<((u64, String, String, String, Filter, Vec<SortRule>), Rc<Vec<String>>)>,
     pub(super) kanban_scroll: ScrollHandle,
     pub(super) gallery_scroll: UniformListScrollHandle,
     pub(super) detail_scroll: ScrollHandle,
@@ -523,27 +523,25 @@ impl BaseEditor {
     pub(super) fn rows(&mut self) -> Rc<Vec<String>> {
         let v = self.view();
         let ver = self.b().ver;
-        let key = (
-            self.tid.clone(),
-            self.vid.clone(),
-            format!("{}\u{1}{}\u{1}{}", self.search, serde_json::to_string(&v.filter).unwrap_or_default(), serde_json::to_string(&v.sorts).unwrap_or_default()),
-        );
-        if let Some(((k_ver, k_tid, k_vid, k_q), rows)) = &mut self.rows_cache {
-            if (k_tid.as_str(), k_vid.as_str(), k_q.as_str()) == (key.0.as_str(), key.1.as_str(), key.2.as_str()) {
+        if let Some(((k_ver, k_tid, k_vid, k_search, k_filter, k_sorts), rows)) = &mut self.rows_cache {
+            if *k_tid == self.tid && *k_vid == self.vid && *k_search == self.search && *k_filter == v.filter && *k_sorts == v.sorts {
                 if *k_ver == ver {
                     return rows.clone();
                 }
+                let old_ver = *k_ver;
+                // 仅当有增量刷新候选时才克隆/写时拷贝；避免先无条件克隆 10 万行再失败丢弃
                 let mut list = (**rows).clone();
-                let ok = self.base.borrow().refresh_rows(&key.0, &v, &self.search, &mut list, *k_ver);
+                let ok = self.base.borrow().refresh_rows(&self.tid, &v, &self.search, &mut list, old_ver);
                 if ok {
                     let rc = Rc::new(list);
-                    self.rows_cache = Some(((ver, key.0, key.1, key.2), rc.clone()));
+                    *k_ver = ver;
+                    *rows = rc.clone();
                     return rc;
                 }
             }
         }
         let rows = Rc::new(self.b().view_records(&self.tid, &v, &self.search));
-        self.rows_cache = Some(((ver, key.0, key.1, key.2), rows.clone()));
+        self.rows_cache = Some(((ver, self.tid.clone(), self.vid.clone(), self.search.clone(), v.filter, v.sorts), rows.clone()));
         rows
     }
 
@@ -686,7 +684,7 @@ impl BaseEditor {
         let url = self.bm().press_button(&tid, rid, fid);
         self.commit(cx);
         if let Some(u) = url {
-            cx.open_url(&u);
+            crate::ui::open_external_url(&u, cx);
         }
     }
 

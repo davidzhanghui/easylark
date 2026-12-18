@@ -1535,7 +1535,7 @@ impl BoardEditor {
                         .child(div().size(px(14.)).rounded_full().bg(gpui::white())),
                 )
                 .on_click(cx.listener(move |_, _, _, cx| {
-                    f(&mut PREFS.lock().unwrap());
+                    f(&mut PREFS.lock().unwrap_or_else(|e| e.into_inner()));
                     cx.notify();
                 }))
         };
@@ -1651,7 +1651,7 @@ impl BoardEditor {
                 .child(self.menu_row("m-grid", if prefs().grid { "隐藏网格" } else { "显示网格" }, "⇧G", false, t).on_click(cx.listener(
                     move |this, _, _, cx| {
                         done(this);
-                        let mut p = PREFS.lock().unwrap();
+                        let mut p = PREFS.lock().unwrap_or_else(|e| e.into_inner());
                         p.grid = !p.grid;
                         cx.notify();
                     },

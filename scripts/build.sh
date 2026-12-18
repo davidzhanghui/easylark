@@ -49,11 +49,11 @@ if [ "$FAST" = 0 ]; then
 
   step "静态检查（cargo clippy，零警告）"
   LOG=$(mktemp)
-  cargo clippy --all-targets --quiet -- -D warnings >"$LOG" 2>&1 || { grep -E -A8 '^error' "$LOG" >&2; rm -f "$LOG"; fail "clippy 有警告或错误"; }
+  cargo clippy --all-targets --locked --quiet -- -D warnings >"$LOG" 2>&1 || { grep -E -A8 '^error' "$LOG" >&2; rm -f "$LOG"; fail "clippy 有警告或错误"; }
   rm -f "$LOG"
 
   step "单元测试（cargo test）"
-  if ! cargo test --quiet 2>&1 | tail -n 4; then fail "单元测试未通过"; fi
+  if ! cargo test --locked --quiet 2>&1 | tail -n 4; then fail "单元测试未通过"; fi
 fi
 
 # ───────────── 编译 ─────────────

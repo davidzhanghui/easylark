@@ -564,3 +564,8 @@ LaTeX · 支持 KaTeX 全部语法	LaTeX · full KaTeX syntax
 没有可移动的目标位置	No available destination
 当前所在	Current
 ↵ 移动	↵ Move
+返回文档	Back to Doc
+所有修改自动保存在本机	All changes saved locally
+保存失败	Save failed
+立即重启恢复	Restart & Restore Now
+取消恢复	Cancel Restore

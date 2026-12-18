@@ -55,6 +55,7 @@ pub fn write(base: &str, changes: &[Change], after: bool) {
                 },
             }
         }
+        tx.execute("UPDATE objects SET updated = ?2 WHERE id = ?1", params![base, crate::store::now_ms()])?;
         tx.commit()
     });
 }
@@ -141,15 +142,15 @@ fn rows<T: serde::de::DeserializeOwned>(c: &rusqlite::Connection, sql: &str, bas
 
 /// 从数据库装载整个多维表格。
 pub fn load(id: &str, meta: BaseMeta) -> Base {
-    let t0 = std::time::Instant::now();
-    let b = load_inner(id, meta);
-    super::stress::record(&super::stress::LOAD_US, t0);
-    b
+    load_inner(id, meta)
 }
 
 fn load_inner(id: &str, meta: BaseMeta) -> Base {
     let Some(store) = store() else { return Base::from_parts(id, meta, vec![]) };
+    let t_flush = std::time::Instant::now();
     store.flush();
+    super::stress::record(&super::stress::FLUSH_US, t_flush);
+    let t0 = std::time::Instant::now();
     let mut bad = 0usize;
     let mut unreadable = vec![];
     let tables = store.with_conn(|c| {
@@ -186,6 +187,7 @@ fn load_inner(id: &str, meta: BaseMeta) -> Base {
     shown.tables.retain(|t| !unreadable.contains(t));
     let mut b = Base::from_parts(id, shown, tables);
     b.unreadable = unreadable;
+    super::stress::record(&super::stress::LOAD_US, t0);
     b
 }
 

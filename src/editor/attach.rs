@@ -225,6 +225,9 @@ fn preview_page(path: &str, name: &str, kind: Preview, dark: bool) -> Option<Pat
     if out.exists() {
         return Some(out);
     }
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) > 64 * 1024 * 1024 {
+        return None;
+    }
     let src = decode_text(&std::fs::read(path).ok()?);
     let body = if kind == Preview::Markdown {
         let blocks = crate::convert::md_to_blocks(&src);
@@ -308,8 +311,8 @@ pub(crate) fn file_live_src(path: &str, name: &str, dark: bool) -> Option<crate:
         k @ (Preview::Markdown | Preview::Text | Preview::Html) => {
             preview_page(path, name, k, dark).map(|p| crate::webview::LiveSrc::File { path: p, network: false })
         }
-        // PDF 用 WebKit 自带的阅读器（以文件 URL 加载）
-        Preview::Pdf => Some(crate::webview::LiveSrc::File { path: path.into(), network: true }),
+        // PDF 用 WebKit 自带的阅读器：禁用 JS 并仅授予该单文件读权限
+        Preview::Pdf => Some(crate::webview::LiveSrc::Pdf { path: path.into() }),
         Preview::Office => Some(crate::webview::LiveSrc::QuickLook { path: path.into() }),
         Preview::WebVideo => video_page(path).map(|(page, root)| crate::webview::LiveSrc::Media { page, root }),
         _ => None,
@@ -327,7 +330,9 @@ fn video_page(path: &str) -> Option<(PathBuf, PathBuf)> {
     // （原来取缓存目录与 assets 的共同上级，等于把整个数据目录、包括数据库都开放给了页面）。
     // 视频以硬链接放进来：不占额外空间；跨卷等硬链接失败时退回拷贝。
     let root = crate::webview::cache_dir().join(format!("webm-{}", crate::webview::hash_key(&[path, "webm3"])));
-    let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "webm".into());
+    let raw_ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    let ext: String = raw_ext.chars().filter(char::is_ascii_alphanumeric).collect();
+    let ext = if ext.is_empty() { "webm".to_string() } else { ext };
     let video = root.join(format!("video.{ext}"));
     let page = root.join("index.html");
     if !video.exists() {
@@ -385,9 +390,10 @@ fn ql_thumb(path: &str, cx: &mut App) -> Thumb {
             .background_executor()
             .spawn(async move {
                 std::fs::create_dir_all(&dir).ok();
-                std::process::Command::new("qlmanage")
+                std::process::Command::new("/usr/bin/qlmanage")
                     .args(["-t", "-s", "1200", "-o"])
                     .arg(&dir)
+                    .arg("--")
                     .arg(&src)
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())

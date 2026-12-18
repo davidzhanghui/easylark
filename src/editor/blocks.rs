@@ -1217,7 +1217,11 @@ impl Editor {
                     let f = file.to_string();
                     move |_, _, _, cx| {
                         cx.stop_propagation();
-                        cx.open_url(&format!("file://{f}"));
+                        if let (Ok(assets), Ok(canon)) = (crate::store::data_dir().join("assets").canonicalize(), std::path::Path::new(&f).canonicalize()) {
+                            if canon.starts_with(assets) {
+                                let _ = std::process::Command::new("/usr/bin/open").arg("--").arg(&canon).spawn();
+                            }
+                        }
                     }
                 }),
             ));
@@ -1577,7 +1581,7 @@ impl Editor {
                     window.focus(&this.focus);
                     this.mouse_select(Pos::new(ix, 0, 0), 1, ev.modifiers.shift, cx);
                     if !ev.modifiers.shift {
-                        cx.open_url(&u1);
+                        crate::ui::open_external_url(&u1, cx);
                     }
                 }),
             )

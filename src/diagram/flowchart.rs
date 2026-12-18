@@ -196,7 +196,7 @@ impl Graph {
             }
         }
         for ((node, side), mut list) in groups {
-            list.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
+            list.sort_by(|a, b| a.2.total_cmp(&b.2));
             let (r, m) = (rects[node], list.len());
             let step = if m > 1 { (0.56 / (m - 1) as f32).min(0.22) } else { 0. };
             for (i, (k, end, _)) in list.into_iter().enumerate() {
@@ -532,7 +532,7 @@ impl Graph {
             // 先按跨度降序稳定预排，再做局部成对交换消除所有可避免的垂线-横线交叉
             ids.sort_by(|&ia, &ib| {
                 let (a, b) = (&all_jogs[ia], &all_jogs[ib]);
-                (b.c_hi - b.c_lo).partial_cmp(&(a.c_hi - a.c_lo)).unwrap()
+                (b.c_hi - b.c_lo).total_cmp(&(a.c_hi - a.c_lo))
             });
             for _ in 0..ids.len().min(12) {
                 let mut swapped = false;
@@ -617,7 +617,7 @@ fn place_edge_labels(lines: &mut [LineItem], node_rects: &[crate::canvas::Rect],
             (i, len)
         })
         .collect();
-    order.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    order.sort_by(|a, b| a.1.total_cmp(&b.1));
     const TS: [f32; 13] = [0.50, 0.44, 0.56, 0.36, 0.64, 0.28, 0.72, 0.20, 0.80, 0.32, 0.68, 0.14, 0.86];
     for (idx, _) in order {
         let cmds = crate::canvas::paint::line_cmds(&lines[idx]);

@@ -5,6 +5,21 @@ use gpui::*;
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
+/// 允许由外部浏览器 / 邮件客户端打开的 URL 协议白名单，防止 `file://`、`smb://`、`ssh://`、`javascript:` 等注入。
+pub fn is_safe_external_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else { return false };
+    matches!(parsed.scheme(), "http" | "https" | "mailto")
+}
+
+/// 通过系统打开经过协议白名单校验的外部链接。
+pub fn open_external_url(raw: &str, cx: &mut App) {
+    if is_safe_external_url(raw) {
+        if let Ok(parsed) = url::Url::parse(raw.trim()) {
+            cx.open_url(parsed.as_str());
+        }
+    }
+}
+
 /// 线性图标（24×24，描边风格），路径数据内嵌在二进制里，无需外部资源文件。
 fn icon_body(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -592,4 +607,21 @@ pub fn hscrollbar(handle: ScrollHandle, viewport: ScrollHandle, drag: ScrollDrag
     .top_0()
     .left_0()
     .size_full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_external_url;
+
+    #[test]
+    fn external_url_allowlist_blocks_dangerous_schemes() {
+        assert!(is_safe_external_url("https://example.com/path?a=1"));
+        assert!(is_safe_external_url(" http://example.org "));
+        assert!(is_safe_external_url("mailto:user@example.com"));
+        assert!(!is_safe_external_url("file:///etc/passwd"));
+        assert!(!is_safe_external_url("smb://internal/share"));
+        assert!(!is_safe_external_url("ssh://root@127.0.0.1"));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(!is_safe_external_url("data:text/html,<script>"));
+    }
 }

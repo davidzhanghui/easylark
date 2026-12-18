@@ -314,6 +314,20 @@ fn align_attr(align: u8, valign: u8) -> String {
     }
 }
 
+/// 导出 HTML 的 `<a href>` 安全协议白名单，拦截 `javascript:` / `data:` / `vbscript:` 等脚本协议。
+pub fn safe_href(url: &str) -> &str {
+    let t = url.trim();
+    if t.starts_with('#') || t.starts_with('/') {
+        return t;
+    }
+    let lower = t.get(..16).unwrap_or(t).to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        t
+    } else {
+        "#"
+    }
+}
+
 pub fn rich_to_html(r: &RichText) -> String {
     let mut out = String::new();
     for (range, m) in r.runs() {
@@ -351,7 +365,7 @@ pub fn rich_to_html(r: &RichText) -> String {
             s = format!("<span style=\"{style}\">{s}</span>");
         }
         if let Some(link) = &m.link {
-            s = format!("<a href=\"{}\">{s}</a>", html_escape(link));
+            s = format!("<a href=\"{}\">{s}</a>", html_escape(safe_href(link)));
         }
         out.push_str(&s);
     }
@@ -467,7 +481,7 @@ pub fn blocks_to_html(blocks: &[impl std::ops::Deref<Target = Block>]) -> String
             }
             BlockKind::Countdown { target, .. } => out.push_str(&format!("<p>⏳ 倒计时：{}</p>", fmt_ts(*target))),
             BlockKind::Button { action, url, style } => {
-                let href = if action == "open_url" { html_escape(url) } else { "#".into() };
+                let href = if action == "open_url" { html_escape(safe_href(url)) } else { "#".into() };
                 let (_, bg, fg) = crate::model::BUTTON_COLORS[crate::model::button_color(*style)];
                 out.push_str(&format!(
                     "<p><a href=\"{href}\" style=\"display:inline-block;padding:2px 8px;border-radius:4px;background:#{bg:06x};color:#{fg:06x};text-decoration:none\">{t}</a></p>"
@@ -502,10 +516,11 @@ pub fn blocks_to_html(blocks: &[impl std::ops::Deref<Target = Block>]) -> String
             BlockKind::LinkCard { url } => {
                 let (title, desc) = crate::linkcard::cached_text(url);
                 out.push_str(&format!(
-                    "<p><a href=\"{0}\" style=\"display:block;border:1px solid #dee0e3;border-radius:8px;padding:10px 14px;text-decoration:none;color:inherit\"><b>{1}</b><br><span style=\"color:#646a73\">{2}</span><br><span style=\"color:#8f959e;font-size:12px\">{0}</span></a></p>",
-                    html_escape(url),
+                    "<p><a href=\"{0}\" style=\"display:block;border:1px solid #dee0e3;border-radius:8px;padding:10px 14px;text-decoration:none;color:inherit\"><b>{1}</b><br><span style=\"color:#646a73\">{2}</span><br><span style=\"color:#8f959e;font-size:12px\">{3}</span></a></p>",
+                    html_escape(safe_href(url)),
                     html_escape(&title),
-                    html_escape(&desc)
+                    html_escape(&desc),
+                    html_escape(url)
                 ));
             }
             BlockKind::Video { path, .. } => out.push_str(&format!("<video controls style=\"max-width:100%\" src=\"file://{}\"></video>", html_escape(path))),
@@ -530,6 +545,14 @@ pub fn human_size(n: u64) -> String {
     }
 }
 
+/// 仅允许读取位于应用 `assets/` 或渲染 `cache/` 目录下的图片文件，防止导出 HTML 读取并内联任意本机文件。
+fn allowed_local_image(path: &std::path::Path) -> bool {
+    let Ok(canon) = path.canonicalize() else { return false };
+    let assets_ok = crate::store::data_dir().join("assets").canonicalize().is_ok_and(|a| canon.starts_with(a));
+    let cache_ok = crate::webview::cache_dir().canonicalize().is_ok_and(|c| canon.starts_with(c));
+    assets_ok || cache_ok
+}
+
 /// 图片转为 data URI，保证导出的 HTML 是自包含的。
 pub fn img_src(path: &std::path::Path) -> String {
     use base64::Engine;
@@ -540,9 +563,12 @@ pub fn img_src(path: &std::path::Path) -> String {
         "svg" => "image/svg+xml",
         _ => "image/jpeg",
     };
+    if !allowed_local_image(path) {
+        return String::new();
+    }
     match std::fs::read(path) {
         Ok(bytes) => format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)),
-        Err(_) => format!("file://{}", path.display()),
+        Err(_) => format!("file://{}", html_escape(&path.to_string_lossy())),
     }
 }
 
@@ -1470,16 +1496,18 @@ fn save_image_src(src: &str, assets_dir: &Path) -> Option<String> {
     if let Some(rest) = src.strip_prefix("//") {
         return Some(format!("https://{rest}"));
     }
-    let path = src.strip_prefix("file://").unwrap_or(src);
-    if Path::new(path).is_file() {
-        return Some(path.to_string());
+    // 拒绝任意 `file://` 或未在 assets 目录内的本地路径，防止 HTML 粘贴诱导后续导出外泄敏感文件
+    if src.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("file://")) {
+        return None;
     }
     None
 }
 
 pub fn save_image_bytes(bytes: &[u8], ext: &str, assets_dir: &Path) -> Option<String> {
+    let safe_ext: String = ext.chars().filter(char::is_ascii_alphanumeric).collect();
+    let ext = if safe_ext.is_empty() { "png" } else { safe_ext.as_str() };
     let path = assets_dir.join(format!("{}.{ext}", crate::store::new_uuid()));
-    std::fs::write(&path, bytes).ok()?;
+    crate::store::write_atomic(&path, bytes).ok()?;
     Some(path.to_string_lossy().to_string())
 }
 
@@ -1758,5 +1786,15 @@ mod tests {
         assert_eq!(bs.len(), 1);
         assert_eq!(bs[0].kind, BlockKind::Text);
         assert_eq!(bs[0].text.text, "hello world next");
+    }
+
+    #[test]
+    fn html_export_and_paste_block_unsafe_schemes_and_local_reads() {
+        assert_eq!(safe_href("javascript:alert(1)"), "#");
+        assert_eq!(safe_href("data:text/html,hi"), "#");
+        assert_eq!(safe_href("https://example.com"), "https://example.com");
+        assert_eq!(img_src(Path::new("/etc/passwd")), "");
+        let bs = html_to_blocks("<img src=\"file:///etc/passwd\">", Path::new("/tmp"));
+        assert!(!bs.iter().any(|b| matches!(&b.kind, BlockKind::Image { path, .. } if path == "/etc/passwd")));
     }
 }

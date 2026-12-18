@@ -722,22 +722,27 @@ impl SheetEditor {
     /// 本机其他电子表格：(对象 id, 所在文档标题)
     fn sheet_list(&self) -> Vec<(String, String)> {
         let Some(store) = crate::objects::store() else { return vec![] };
-        let ids: Vec<String> = store.with_conn(|c| {
-            let Ok(mut st) = c.prepare("SELECT id FROM objects WHERE kind = 'sheet' ORDER BY updated DESC") else { return vec![] };
-            st.query_map([], |r| r.get(0)).map(|it| it.filter_map(|x| x.ok()).collect()).unwrap_or_default()
+        let (ids, docs): (Vec<String>, Vec<(String, String)>) = store.with_conn(|c| {
+            let ids = c
+                .prepare("SELECT id FROM objects WHERE kind = 'sheet' ORDER BY updated DESC")
+                .and_then(|mut st| st.query_map([], |r| r.get(0)).map(|it| it.filter_map(|x| x.ok()).collect()))
+                .unwrap_or_default();
+            let docs = c
+                .prepare("SELECT title, content FROM docs WHERE deleted = 0")
+                .and_then(|mut st| st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map(|it| it.filter_map(|x| x.ok()).collect()))
+                .unwrap_or_default();
+            (ids, docs)
         });
         ids.into_iter()
             .filter(|id| *id != self.obj_id)
             .map(|id| {
-                let title: String = store.with_conn(|c| {
-                    c.query_row("SELECT title FROM docs WHERE content LIKE ?1 AND deleted = 0 LIMIT 1", [format!("%{id}%")], |r| r.get(0)).unwrap_or_default()
-                });
+                let title = docs.iter().find(|(_, content)| content.contains(&id)).map(|(t, _)| t.as_str()).unwrap_or("");
                 let preview = crate::objects::sheet(&id)
                     .map(|s| crate::objects::sheet_values(&s, 1, 4).first().map(|r| r.join(" · ")).unwrap_or_default())
                     .unwrap_or_default();
                 let label = format!(
                     "{}{}",
-                    if title.is_empty() { "未命名文档".to_string() } else { title },
+                    if title.is_empty() { crate::i18n::tr("未命名文档").to_string() } else { title.to_string() },
                     if preview.is_empty() { String::new() } else { format!("　{preview}") }
                 );
                 (id, label)

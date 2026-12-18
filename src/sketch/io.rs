@@ -67,6 +67,10 @@ fn from_value(mut v: Value) -> Result<SketchDoc> {
         return Err(anyhow!("缺少 elements"));
     }
     let mut d: SketchDoc = serde_json::from_value(v)?;
+    // 外部导入 / 剪贴板粘贴不得携带任意本地文件路径，防止导出或拷贝时读取本机敏感文件
+    for f in d.files.values_mut() {
+        f.local_path = None;
+    }
     // 文件里的 null 字段统一成默认值
     for e in d.elements.iter_mut() {
         if e.kind == "text" && e.text.is_none() {
@@ -118,7 +122,7 @@ fn urlencoding_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -130,10 +134,19 @@ fn urlencoding_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// 仅允许读取位于应用 `assets/` 目录下的本地附件文件，防止任意本地文件读取外泄。
+fn is_under_assets_dir(p: &Path) -> bool {
+    let Ok(assets) = crate::store::data_dir().join("assets").canonicalize() else { return false };
+    p.canonicalize().is_ok_and(|canon| canon.starts_with(&assets))
+}
+
 /// 本地图片 → dataURL（导出 / 复制到剪贴板时）。
 fn inline_files(d: &mut SketchDoc) {
     for f in d.files.values_mut() {
         if let Some(p) = f.local_path.take() {
+            if !is_under_assets_dir(Path::new(&p)) {
+                continue;
+            }
             if let Ok(bytes) = std::fs::read(&p) {
                 let mime = if f.mime_type.is_empty() { mime_of(&p).to_string() } else { f.mime_type.clone() };
                 f.data_url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
@@ -192,6 +205,8 @@ pub fn lz_decompress_base64(input: &str) -> Option<String> {
 }
 
 fn lz_decompress(length: usize, reset: u32, get: impl Fn(usize) -> u32) -> Option<String> {
+    const MAX_LZ_OUT: usize = 16 * 1024 * 1024;
+    const MAX_LZ_DICT: usize = 1 << 20;
     let mut dict: Vec<Vec<u16>> = vec![vec![0], vec![1], vec![2]];
     let mut enlarge_in: u32 = 4;
     let mut dict_size: usize = 4;
@@ -200,9 +215,12 @@ fn lz_decompress(length: usize, reset: u32, get: impl Fn(usize) -> u32) -> Optio
     let mut val = get(0);
     let mut position = reset;
     let mut index = 1usize;
-    let read = |n: u32, val: &mut u32, position: &mut u32, index: &mut usize| -> u32 {
+    let read = |n: u32, val: &mut u32, position: &mut u32, index: &mut usize| -> Option<u32> {
+        if n >= 30 {
+            return None;
+        }
         let mut bits = 0u32;
-        let maxpower = 1u32 << n;
+        let maxpower = 1u32.checked_shl(n)?;
         let mut power = 1u32;
         while power != maxpower {
             let resb = *val & *position;
@@ -215,24 +233,24 @@ fn lz_decompress(length: usize, reset: u32, get: impl Fn(usize) -> u32) -> Optio
             bits |= if resb > 0 { 1 } else { 0 } * power;
             power <<= 1;
         }
-        bits
+        Some(bits)
     };
-    let c: Vec<u16> = match read(2, &mut val, &mut position, &mut index) {
-        0 => vec![read(8, &mut val, &mut position, &mut index) as u16],
-        1 => vec![read(16, &mut val, &mut position, &mut index) as u16],
+    let c: Vec<u16> = match read(2, &mut val, &mut position, &mut index)? {
+        0 => vec![read(8, &mut val, &mut position, &mut index)? as u16],
+        1 => vec![read(16, &mut val, &mut position, &mut index)? as u16],
         _ => return Some(String::new()),
     };
     dict.push(c.clone());
     let mut w = c.clone();
     result.extend_from_slice(&c);
     loop {
-        if index > length + 1 {
+        if index > length + 1 || dict.len() > MAX_LZ_DICT {
             return None;
         }
-        let mut cc = read(num_bits, &mut val, &mut position, &mut index) as usize;
+        let mut cc = read(num_bits, &mut val, &mut position, &mut index)? as usize;
         match cc {
             0 | 1 => {
-                let b = read(if cc == 0 { 8 } else { 16 }, &mut val, &mut position, &mut index) as u16;
+                let b = read(if cc == 0 { 8 } else { 16 }, &mut val, &mut position, &mut index)? as u16;
                 dict.push(vec![b]);
                 dict_size += 1;
                 cc = dict_size - 1;
@@ -242,28 +260,37 @@ fn lz_decompress(length: usize, reset: u32, get: impl Fn(usize) -> u32) -> Optio
             _ => {}
         }
         if enlarge_in == 0 {
-            enlarge_in = 1 << num_bits;
+            enlarge_in = 1u32.checked_shl(num_bits)?;
             num_bits += 1;
+            if num_bits >= 30 {
+                return None;
+            }
         }
         let entry: Vec<u16> = if cc < dict.len() {
             dict[cc].clone()
-        } else if cc == dict_size {
+        } else if cc == dict_size && !w.is_empty() {
             let mut e = w.clone();
             e.push(w[0]);
             e
         } else {
             return None;
         };
+        if result.len().saturating_add(entry.len()) > MAX_LZ_OUT {
+            return None;
+        }
         result.extend_from_slice(&entry);
         let mut ne = w.clone();
-        ne.push(entry[0]);
+        ne.push(*entry.first()?);
         dict.push(ne);
         dict_size += 1;
         enlarge_in -= 1;
         w = entry;
         if enlarge_in == 0 {
-            enlarge_in = 1 << num_bits;
+            enlarge_in = 1u32.checked_shl(num_bits)?;
             num_bits += 1;
+            if num_bits >= 30 {
+                return None;
+            }
         }
     }
 }
@@ -305,9 +332,14 @@ mod tests {
 
     #[test]
     fn files_externalize_and_inline() {
+        let _env = crate::store::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_dir = std::env::var_os(crate::store::DATA_DIR_ENV);
         let src = include_str!("../../tests/fixtures/sketch/official.excalidraw");
         let mut d = parse(src).unwrap();
-        let dir = std::env::temp_dir().join(format!("sb-sketch-{}", new_id()));
+        let root = std::env::temp_dir().join(format!("sb-sketch-{}", new_id()));
+        let dir = root.join("assets");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var(crate::store::DATA_DIR_ENV, &root);
         externalize_files(&mut d, &dir);
         let f = d.files.values().next().unwrap();
         assert!(f.data_url.is_empty());
@@ -318,7 +350,22 @@ mod tests {
         let file = out["files"].as_object().unwrap().values().next().unwrap();
         assert!(file["dataURL"].as_str().unwrap().starts_with("data:image/png;base64,"));
         assert!(file.get("stonebrookPath").is_none());
-        std::fs::remove_dir_all(dir).ok();
+        match old_dir {
+            Some(v) => std::env::set_var(crate::store::DATA_DIR_ENV, v),
+            None => std::env::remove_var(crate::store::DATA_DIR_ENV),
+        }
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn rejects_external_local_path_and_non_asset_inline_and_bad_pct() {
+        assert_eq!(urlencoding_decode("%中A%41"), "%中AA");
+        let evil = r#"{"type":"excalidraw","elements":[],"files":{"f1":{"id":"f1","mimeType":"image/png","dataURL":"","stonebrookPath":"/etc/passwd"}}}"#;
+        let mut d = parse(evil).unwrap();
+        assert!(d.files["f1"].local_path.is_none());
+        d.files.get_mut("f1").unwrap().local_path = Some("/etc/passwd".into());
+        inline_files(&mut d);
+        assert!(d.files["f1"].data_url.is_empty());
     }
 
     #[test]

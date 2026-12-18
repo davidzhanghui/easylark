@@ -979,7 +979,7 @@ impl BoardEditor {
                                         .hover(|s| s.opacity(0.8))
                                         .child(icon("info", 15., t.accent))
                                         .child(help)
-                                        .on_click(move |_, _, cx| cx.open_url(help_url)),
+                                        .on_click(move |_, _, cx| crate::ui::open_external_url(help_url, cx)),
                                 )
                                 .child(div().flex_1())
                                 .child(btn("code-cancel", "取消", false, true).on_click(cx.listener(|this, _, window, cx| this.close_code(window, cx))))

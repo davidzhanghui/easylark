@@ -40,8 +40,12 @@ pub fn to_ref(s: &str) -> String {
     to_ref_with(s, &dir_prefix()).unwrap_or_else(|| s.to_string())
 }
 
+fn has_parent_dir(rel: &str) -> bool {
+    Path::new(rel).components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 fn to_ref_with(s: &str, prefix: &str) -> Option<String> {
-    s.strip_prefix(prefix).filter(|rel| !rel.is_empty() && !rel.contains("..")).map(|rel| format!("{REF_PREFIX}{rel}"))
+    s.strip_prefix(prefix).filter(|rel| !rel.is_empty() && !has_parent_dir(rel)).map(|rel| format!("{REF_PREFIX}{rel}"))
 }
 
 /// 相对引用 → 绝对路径（其他字符串原样返回，旧数据里的绝对路径也照常可用）。
@@ -50,7 +54,7 @@ pub fn resolve(s: &str) -> String {
 }
 
 fn resolve_with(s: &str, prefix: &str) -> Option<String> {
-    s.strip_prefix(REF_PREFIX).filter(|rel| !rel.contains("..")).map(|rel| format!("{prefix}{rel}"))
+    s.strip_prefix(REF_PREFIX).filter(|rel| !has_parent_dir(rel)).map(|rel| format!("{prefix}{rel}"))
 }
 
 fn walk(v: &mut Value, f: &dyn Fn(&str) -> Option<String>) {
@@ -119,49 +123,85 @@ pub fn json_text_in(s: &str) -> String {
     }
 }
 
-/// 把外部文件拷进 assets：拷完把修改时间设为现在。
+/// 把外部文件拷进 assets：先拷贝到同目录临时文件再原子改名替换，拷完把修改时间设为现在。
 /// APFS 上 `fs::copy` 走 clonefile 会保留源文件的修改时间，不改的话刚导入的老照片会被回收当成「7 天前的未引用文件」。
 pub fn import_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
-    let n = std::fs::copy(src, dst)?;
-    if let Ok(f) = std::fs::File::options().write(true).open(dst) {
-        let _ = f.set_modified(std::time::SystemTime::now());
+    if let Some(p) = dst.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let name = dst.file_name().and_then(|s| s.to_str()).unwrap_or("asset");
+    let tmp = dst.with_file_name(format!(".{name}.tmp.{}", crate::store::new_uuid()));
+    let n = match std::fs::copy(src, &tmp) {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let now = std::time::SystemTime::now();
+    if std::fs::File::options().write(true).open(dst).and_then(|f| f.set_modified(now)).is_err() {
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(dst) {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perm = meta.permissions();
+            let mode = perm.mode();
+            if mode & 0o200 == 0 {
+                perm.set_mode(mode | 0o200);
+                if std::fs::set_permissions(dst, perm).is_ok() {
+                    let _ = std::fs::File::options().write(true).open(dst).and_then(|f| f.set_modified(now));
+                }
+            }
+        }
     }
     Ok(n)
 }
 
 // ───────────── 回收 ─────────────
 
-/// 从文本里收集被引用的资源顶层名（`assets/` 下的第一级文件名或目录名）。
-/// 同时认相对引用与旧数据里的绝对路径。
-pub fn collect_refs(texts: &[String], abs_prefix: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for t in texts {
-        for pat in [REF_PREFIX, abs_prefix] {
-            let mut rest = t.as_str();
-            while let Some(i) = rest.find(pat) {
-                rest = &rest[i + pat.len()..];
-                // 顶层名到 `/` 或 JSON 字符串结束（引号、反斜杠转义）为止
-                let end = rest.find(|c: char| matches!(c, '/' | '"' | '\\' | '\'' | ')' | '<' | '>') || c.is_whitespace()).unwrap_or(rest.len());
-                if end > 0 {
-                    out.insert(rest[..end].to_string());
-                }
+/// 流式扫描单段文本，将引用到的顶层资产名写入 `out`（避免把全部数据库内容攒进内存）。
+pub fn collect_refs_str(text: &str, abs_prefix: &str, out: &mut HashSet<String>) {
+    for pat in [REF_PREFIX, abs_prefix] {
+        let mut rest = text;
+        while let Some(i) = rest.find(pat) {
+            rest = &rest[i + pat.len()..];
+            // 顶层名到 `/` 或 JSON 字符串结束（引号、反斜杠转义）为止
+            let end = rest.find(|c: char| matches!(c, '/' | '"' | '\\' | '\'' | ')' | '<' | '>') || c.is_whitespace()).unwrap_or(rest.len());
+            if end > 0 {
+                out.insert(rest[..end].to_string());
             }
         }
     }
+}
+
+/// 从文本里收集被引用的资源顶层名（`assets/` 下的第一级文件名或目录名）。
+/// 同时认相对引用与旧数据里的绝对路径。
+#[cfg(test)]
+pub fn collect_refs(texts: &[String], abs_prefix: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for t in texts {
+        collect_refs_str(t, abs_prefix, &mut out);
+    }
     out
+}
+
+pub fn assets_abs_prefix(assets: &Path) -> String {
+    let mut prefix = assets.to_string_lossy().to_string();
+    if !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    prefix
 }
 
 fn age_ms(meta: &std::fs::Metadata) -> u128 {
     meta.modified().ok().and_then(|t| t.elapsed().ok()).map(|d| d.as_millis()).unwrap_or(0)
 }
 
-/// 回收未被引用的资源：返回 (删除条目数, 释放字节数)。`texts` 必须是完整的引用集合，读失败时不要调用。
-pub fn gc_assets(assets: &Path, texts: &[String]) -> (usize, u64) {
-    let mut prefix = assets.to_string_lossy().to_string();
-    if !prefix.ends_with('/') {
-        prefix.push('/');
-    }
-    let refs = collect_refs(texts, &prefix);
+/// 回收未被引用的资源（直接接受已收集的顶层引用名集合）。
+pub fn gc_assets_with_refs(assets: &Path, refs: &HashSet<String>) -> (usize, u64) {
     let mut n = 0;
     let mut bytes = 0;
     let Ok(rd) = std::fs::read_dir(assets) else { return (0, 0) };
@@ -230,6 +270,14 @@ fn collect_files(p: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>)
     }
 }
 
+/// 回收未被引用的资源：返回 (删除条目数, 释放字节数)。`texts` 必须是完整的引用集合，读失败时不要调用。
+#[cfg(test)]
+pub fn gc_assets(assets: &Path, texts: &[String]) -> (usize, u64) {
+    let prefix = assets_abs_prefix(assets);
+    let refs = collect_refs(texts, &prefix);
+    gc_assets_with_refs(assets, &refs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,6 +291,8 @@ mod tests {
         assert_eq!(to_ref_with("/data/assets/../easylark.db", p), None);
         assert_eq!(resolve_with("stonebrook://asset/ab/x.png", p).as_deref(), Some("/data/assets/ab/x.png"));
         assert_eq!(resolve_with("stonebrook://asset/../x", p), None);
+        assert_eq!(to_ref_with("/data/assets/report..v2.png", p).as_deref(), Some("stonebrook://asset/report..v2.png"));
+        assert_eq!(to_ref_with("/data/assets/../escape.png", p), None);
         let mut v = serde_json::json!({"a": ["/data/assets/1.png", {"b": "/data/assets/d/2.png"}], "c": 3});
         walk(&mut v, &|s| to_ref_with(s, p));
         assert_eq!(v["a"][1]["b"], "stonebrook://asset/d/2.png");

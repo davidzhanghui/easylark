@@ -13,8 +13,26 @@ use ironcalc::base::UserModel;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+static DIRTY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn set_dirty(slot: &mut Option<Instant>, dirty: Option<Instant>) {
+    let was = slot.is_some();
+    let now = dirty.is_some();
+    *slot = dirty;
+    match (was, now) {
+        (false, true) => {
+            DIRTY_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+        (true, false) => {
+            DIRTY_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
+        _ => {}
+    }
+}
 
 pub type Sheet = Rc<RefCell<UserModel<'static>>>;
 
@@ -126,33 +144,45 @@ pub fn new_sheet() -> UserModel<'static> {
 
 /// 电子表格的存储格式：IronCalc 工作簿二进制，后面可以跟一段扩展数据（下拉列表、备注、图片等单元格对象，JSON）。
 /// 带扩展数据时以 `EXT_MAGIC` 开头：magic + 工作簿长度（u32 LE）+ 工作簿 + 扩展 JSON；旧数据没有 magic，原样解码。
-const EXT_MAGIC: &[u8; 8] = b"\0INKSX1\0";
+pub(crate) const EXT_MAGIC: &[u8; 8] = b"\0INKSX1\0";
+
+/// 最近一次电子表格编码/解码耗时（微秒），与多维表格分开测量。
+pub static SHEET_SAVE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static SHEET_LOAD_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn sheet_to_bytes(m: &UserModel) -> Vec<u8> {
+    let t0 = std::time::Instant::now();
     let wb = m.to_bytes();
     // 扩展数据里的单元格图片 / 附件路径落盘为相对引用
     let ext = m.get_ext();
     let ext = if ext.is_empty() { String::new() } else { crate::assets::json_text_out(ext) };
-    if ext.is_empty() {
-        return wb;
-    }
-    let mut out = Vec::with_capacity(wb.len() + ext.len() + 12);
-    out.extend_from_slice(EXT_MAGIC);
-    out.extend_from_slice(&(wb.len() as u32).to_le_bytes());
-    out.extend_from_slice(&wb);
-    out.extend_from_slice(ext.as_bytes());
+    let out = if ext.is_empty() {
+        wb
+    } else {
+        let mut out = Vec::with_capacity(wb.len() + ext.len() + 12);
+        out.extend_from_slice(EXT_MAGIC);
+        out.extend_from_slice(&(wb.len() as u32).to_le_bytes());
+        out.extend_from_slice(&wb);
+        out.extend_from_slice(ext.as_bytes());
+        out
+    };
+    SHEET_SAVE_US.store(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
     out
 }
 
 pub fn sheet_from_bytes(bytes: &[u8]) -> Option<UserModel<'static>> {
-    if bytes.len() >= 12 && &bytes[..8] == EXT_MAGIC {
+    let t0 = std::time::Instant::now();
+    let res = if bytes.len() >= 12 && &bytes[..8] == EXT_MAGIC {
         let n = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
         let wb = bytes.get(12..12 + n)?;
         let mut m = UserModel::from_bytes(wb, "en").ok()?;
         m.load_ext(crate::assets::json_text_in(&String::from_utf8_lossy(&bytes[12 + n..])));
-        return Some(m);
-    }
-    UserModel::from_bytes(bytes, "en").ok()
+        Some(m)
+    } else {
+        UserModel::from_bytes(bytes, "en").ok()
+    };
+    SHEET_LOAD_US.store(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    res
 }
 
 /// 把对象交给写线程保存。画板在写线程里序列化；表格 / 多维表格元数据在这里编码（必须在界面线程）。
@@ -251,8 +281,10 @@ thread_local! {
 /// 把无法解码的对象原样备份到 `recovery/`。
 fn backup_corrupt(store: &Store, id: &str, kind: &str, bytes: &[u8]) -> Option<std::path::PathBuf> {
     let dir = store.data_dir.join("recovery");
-    let path = dir.join(format!("obj-{kind}-{id}-{}.bin", crate::store::now_ms()));
-    std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, bytes)).ok().map(|_| path)
+    let safe_kind = crate::store::sanitize_filename_part(kind);
+    let safe_id = crate::store::sanitize_filename_part(id);
+    let path = dir.join(format!("obj-{safe_kind}-{safe_id}-{}-{}.bin", crate::store::now_ms(), crate::store::new_uuid()));
+    crate::store::write_atomic(&path, bytes).ok().map(|_| path)
 }
 
 /// 取对象（必要时从数据库加载），区分「不存在」「读失败」「损坏」。
@@ -374,7 +406,7 @@ pub fn update(id: &str, data: ObjData) {
         e.data = data.clone();
         e.version = next_ver();
         if e.kind == ObjKind::Sheet {
-            e.dirty_since = Some(Instant::now());
+            set_dirty(&mut e.dirty_since, Some(Instant::now()));
             return None;
         }
         Some(e.kind)
@@ -391,7 +423,11 @@ pub fn update(id: &str, data: ObjData) {
         let kind = kind_of(&data);
         OBJS.with(|o| o.borrow_mut().insert(id.to_string(), Entry { kind, data: data.clone(), version: next_ver(), dirty_since: None }));
         if kind == ObjKind::Sheet {
-            OBJS.with(|o| o.borrow_mut().get_mut(id).map(|e| e.dirty_since = Some(Instant::now())));
+            OBJS.with(|o| {
+                if let Some(e) = o.borrow_mut().get_mut(id) {
+                    set_dirty(&mut e.dirty_since, Some(Instant::now()));
+                }
+            });
         } else if let Some(store) = store() {
             persist(&store, id, kind, &data);
         }
@@ -402,27 +438,55 @@ pub fn update(id: &str, data: ObjData) {
     }
 }
 
+/// 是否还有尚未编解码入队的脏对象（供后台线程资源回收避让使用）。
+pub fn has_dirty() -> bool {
+    DIRTY_COUNT.load(Ordering::Acquire) > 0
+}
+
 /// 把停手超过 `SHEET_DEBOUNCE` 的电子表格编码入队；`force` 时不论时间全部入队（退出前用）。
 pub fn flush_dirty(force: bool) {
     let Some(store) = store() else { return };
-    let due: Vec<(String, ObjKind, ObjData)> = OBJS.with(|o| {
+    if store.is_writer_dead() {
+        return;
+    }
+    let due: Vec<(String, ObjKind, ObjData, std::time::Instant)> = OBJS.with(|o| {
         let mut o = o.borrow_mut();
         o.iter_mut()
-            .filter(|(_, e)| e.dirty_since.is_some_and(|t| force || t.elapsed() >= SHEET_DEBOUNCE))
-            .map(|(id, e)| {
-                e.dirty_since = None;
-                (id.clone(), e.kind, e.data.clone())
+            .filter_map(|(id, e)| {
+                let since = e.dirty_since?;
+                if force || since.elapsed() >= SHEET_DEBOUNCE {
+                    set_dirty(&mut e.dirty_since, None);
+                    Some((id.clone(), e.kind, e.data.clone(), since))
+                } else {
+                    None
+                }
             })
             .collect()
     });
-    for (id, kind, data) in due {
+    for (id, kind, data, since) in due {
+        if store.is_writer_dead() {
+            OBJS.with(|o| {
+                if let Some(e) = o.borrow_mut().get_mut(&id) {
+                    if e.dirty_since.is_none() {
+                        set_dirty(&mut e.dirty_since, Some(since));
+                    }
+                }
+            });
+            continue;
+        }
         persist(&store, &id, kind, &data);
     }
 }
 
 /// 删除对象（用完即弃的临时对象，如「以思维导图查看」生成的画板）。
 pub fn remove(id: &str) {
-    OBJS.with(|o| o.borrow_mut().remove(id));
+    OBJS.with(|o| {
+        if let Some(e) = o.borrow_mut().remove(id) {
+            if e.dirty_since.is_some() {
+                DIRTY_COUNT.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    });
     BROKEN.with(|b| b.borrow_mut().remove(id));
     if let Some(s) = store() {
         s.delete_object(id);
@@ -540,6 +604,10 @@ pub fn to_html(_kind: &str, id: &str) -> String {
 
 /// 资源回收：删除未被任何文档（含回收站）、用户模板、同步块引用，且超过 7 天未修改的对象。
 pub fn gc(store: &Store) -> usize {
+    if has_dirty() {
+        eprintln!("对象回收跳过：仍有未入队的电子表格修改");
+        return 0;
+    }
     let refs = match store.reference_texts() {
         Ok(t) => crate::store::collect_ids(&t),
         Err(e) => {
@@ -547,10 +615,17 @@ pub fn gc(store: &Store) -> usize {
             return 0;
         }
     };
+    let ids = match store.object_ids_reader() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("资源回收跳过：读取对象列表失败（{e}）");
+            return 0;
+        }
+    };
     let week = 7 * 24 * 3600 * 1000;
     let now = crate::store::now_ms();
     let mut n = 0;
-    for (id, kind, updated) in store.object_ids() {
+    for (id, kind, updated) in ids {
         if now - updated > week && !refs.contains(&id) {
             store.delete_object(&id);
             if kind == "base" {

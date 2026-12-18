@@ -158,7 +158,7 @@ impl Editor {
         }
         match doc_link_target(url) {
             Some(id) => cx.emit(EditorEvent::OpenDoc(id.to_string())),
-            None => cx.open_url(url),
+            None => crate::ui::open_external_url(url, cx),
         }
     }
 
@@ -299,7 +299,7 @@ impl Editor {
                             .hover(|s| s.bg(t.hover))
                             .child(crate::ui::icon("file", 14., t.text_muted))
                             .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.text).child(if title.trim().is_empty() {
-                                "未命名文档".to_string()
+                                crate::i18n::tr("未命名文档").to_string()
                             } else {
                                 title
                             }))

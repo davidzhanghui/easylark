@@ -291,6 +291,10 @@ fn install_panic_log() {
         let bt = std::backtrace::Backtrace::force_capture();
         let body = format!("[{at}] thread={name}\n位置: {loc}\n消息: {msg}\n\n{bt}\n{}\n", "-".repeat(70));
         use std::io::Write;
+        const MAX_PANIC_LOG_BYTES: u64 = 5 * 1024 * 1024;
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_PANIC_LOG_BYTES) {
+            let _ = std::fs::rename(&path, store::data_dir().join("panic.log.old"));
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
             let _ = f.write_all(body.as_bytes());
         }
@@ -298,34 +302,64 @@ fn install_panic_log() {
     }));
 }
 
-/// 退出前：把还没编码的电子表格入队，并等写队列全部写完。
-pub fn flush_all() {
+/// 退出前：把还没编码的电子表格入队，并等写队列全部写完；返回是否全部落盘且无写错误。
+pub fn flush_all() -> bool {
     objects::flush_dirty(true);
     if let Some(s) = store::global() {
-        s.flush();
+        let before = s.write_error_count();
+        let ok = s.flush();
+        return ok && s.write_error_count() == before;
+    }
+    true
+}
+
+fn flush_all_windows(cx: &mut App) {
+    for win in cx.windows() {
+        if let Some(w) = win.downcast::<Workspace>() {
+            let _ = w.update(cx, |ws, _, cx| {
+                ws.editor().update(cx, |e, _| e.save_now_queued());
+            });
+        }
     }
 }
 
 /// 正常退出：落盘，有下载好的新版本就在退出后装上。
 fn quit_app(cx: &mut App) {
+    flush_all_windows(cx);
     flush_all();
+    if let Some(s) = store::global() {
+        s.shutdown();
+    }
     updater::install_on_quit();
     cx.quit();
 }
 
 /// 从 .app 启动时只允许一个实例；重复启动就把已运行的窗口带到前台。
 fn single_instance() -> Option<std::fs::File> {
-    if updater::current_bundle().is_none() || std::env::var_os("STONEBROOK_SCRIPT").is_some() {
+    if updater::current_bundle().is_none() || (cfg!(feature = "dev") && std::env::var_os("STONEBROOK_SCRIPT").is_some()) {
         return None;
     }
     let dir = store::data_dir();
-    std::fs::create_dir_all(&dir).ok()?;
-    let file = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join(".instance.lock")).ok()?;
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("创建数据目录失败，跳过单实例锁：{e}");
+        return None;
+    }
+    let file = match std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(dir.join(".instance.lock")) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("无法打开单实例锁文件：{e}");
+            return None;
+        }
+    };
     match file.try_lock() {
         Ok(()) => Some(file),
-        Err(_) => {
-            let _ = std::process::Command::new("open").arg("-b").arg("com.shulan.easylark").status();
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let _ = std::process::Command::new("/usr/bin/open").arg("-b").arg("com.shulan.easylark").status();
             std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("单实例加锁失败，继续启动：{e}");
+            None
         }
     }
 }
@@ -335,29 +369,45 @@ fn main() {
     let _instance = single_instance();
     // 上次选择了「从备份恢复」：在打开数据库之前换入
     let restore = backup::apply_pending();
+    if let Some(backup::ApplyResult::Partial(msg)) = &restore {
+        eprintln!("备份恢复部分失败：{msg}");
+        sysui::fatal_dialog("轻雀从备份恢复失败", msg, &store::data_dir());
+        std::process::exit(1);
+    }
     let store = match store::Store::open() {
         Ok(s) => s,
         Err(e) => {
             eprintln!("无法打开数据库: {e:#}");
             // 双击启动的 .app 没有终端，必须给用户一个看得见的说明
             let mut msg = format!("{e:#}\n\n数据目录：{}", store::data_dir().display());
-            if let Some(Err(r)) = &restore {
-                msg.push_str(&format!("\n\n{r}"));
+            match &restore {
+                Some(backup::ApplyResult::Ok { old_dir, .. }) => match backup::rollback_restore(old_dir) {
+                    Ok(()) => {
+                        msg.push_str(&format!("\n\n恢复后的数据库无法打开，已自动将原数据回滚到活动目录（备份保留在 {}），请重新打开轻雀。", old_dir.display()))
+                    }
+                    Err(re) => msg.push_str(&format!("\n\n恢复后的数据库无法打开，且自动回滚失败（{re:#}）。原数据备份在：{}", old_dir.display())),
+                },
+                Some(backup::ApplyResult::Failed(r)) | Some(backup::ApplyResult::Partial(r)) => {
+                    msg.push_str(&format!("\n\n{r}"));
+                }
+                None => {}
             }
             sysui::fatal_dialog("轻雀无法打开数据库", &msg, &store::data_dir());
             std::process::exit(1);
         }
     };
-    // 恢复结果放进存储的提示通道，窗口打开后由工作区以 toast 显示
-    if let Some(r) = restore {
-        store.report_error(r.unwrap_or_else(|e| e));
+    // 恢复结果放进存储的提示/错误通道，窗口打开后由工作区以 toast 显示
+    match restore {
+        Some(backup::ApplyResult::Ok { message, .. }) => store.report_notice(message),
+        Some(backup::ApplyResult::Failed(e)) | Some(backup::ApplyResult::Partial(e)) => store.report_error(e),
+        None => {}
     }
     settings::load(&store);
     i18n::set_english(store.get_kv("lang").as_deref() == Some("en"));
     board::iconlib::warm();
     store::install(store.clone());
     updater::init(&store);
-    // 后台回收：7 天前起不再被任何文档引用的嵌入对象
+    // 后台回收：7 天前起不再被任何文档引用的嵌入对象与资源
     {
         let s = store.clone();
         std::thread::spawn(move || {
@@ -366,15 +416,21 @@ fn main() {
             if n > 0 {
                 eprintln!("回收了 {n} 个未引用对象");
             }
-            // 资源文件：对象回收之后再扫引用；引用读不全就跳过，宁可不回收
-            match s.asset_reference_texts() {
-                Ok(texts) => {
-                    let (n, bytes) = assets::gc_assets(&s.assets_dir(), &texts);
-                    if n > 0 {
-                        eprintln!("回收了 {n} 个未引用资源（{} MB）", bytes / 1024 / 1024);
+            if objects::has_dirty() {
+                eprintln!("资源回收跳过：仍有未入队的电子表格修改");
+            } else {
+                let assets_dir = s.assets_dir();
+                let prefix = assets::assets_abs_prefix(&assets_dir);
+                let mut refs = std::collections::HashSet::new();
+                match s.visit_asset_references(|chunk| assets::collect_refs_str(chunk, &prefix, &mut refs)) {
+                    Ok(()) => {
+                        let (n, bytes) = assets::gc_assets_with_refs(&assets_dir, &refs);
+                        if n > 0 {
+                            eprintln!("回收了 {n} 个未引用资源（{} MB）", bytes / 1024 / 1024);
+                        }
                     }
+                    Err(e) => eprintln!("资源回收跳过：{e}"),
                 }
-                Err(e) => eprintln!("资源回收跳过：{e}"),
             }
             assets::trim_cache(&s.data_dir.join("cache"), assets::CACHE_LIMIT);
         });
@@ -387,10 +443,16 @@ fn main() {
         shortcuts::init(cx);
         cx.set_menus(menus());
         cx.on_action(|_: &Quit, cx: &mut App| quit_app(cx));
-        // 兜底处理 macOS Dock 右键「退出」或系统关机：落盘并在用户已授权时顺手安装更新
-        cx.on_app_quit(|_| async {
-            flush_all();
-            updater::install_on_quit();
+        // 兜底处理 macOS Dock 右键「退出」或系统关机：先刷所有窗口的防抖编辑，再等队列落盘并安装更新
+        cx.on_app_quit(|cx| {
+            flush_all_windows(cx);
+            async {
+                flush_all();
+                if let Some(s) = store::global() {
+                    s.shutdown();
+                }
+                updater::install_on_quit();
+            }
         })
         .detach();
         // 电子表格停手后落盘（只在有脏表时做事）
@@ -416,7 +478,7 @@ fn main() {
                     window_min_size: Some(size(px(720.), px(480.))),
                     app_id: Some("com.shulan.easylark".into()),
                     // 脚本测试模式下用浮动窗口，避免被其他窗口遮挡后 GPUI 暂停绘制
-                    kind: if std::env::var_os("STONEBROOK_SCRIPT").is_some() { WindowKind::Floating } else { WindowKind::Normal },
+                    kind: if cfg!(feature = "dev") && std::env::var_os("STONEBROOK_SCRIPT").is_some() { WindowKind::Floating } else { WindowKind::Normal },
                     ..Default::default()
                 },
                 |window, cx| cx.new(|cx| Workspace::new(store, window, cx)),
@@ -427,10 +489,12 @@ fn main() {
             .update(cx, |ws, window, cx| {
                 let editor = ws.editor().clone();
                 window.focus(&editor.focus_handle(cx));
-                // 关窗口前同步保存
+                // 关窗口前同步保存；超时或写入失败时弹出系统确认框阻止静默关闭
                 window.on_window_should_close(cx, move |_, cx| {
                     editor.update(cx, |e, _| e.save_now_queued());
-                    flush_all();
+                    if !flush_all() {
+                        return sysui::confirm_dialog("仍有未保存的修改", "保存到本地磁盘超时或发生写入错误，是否仍然强制关闭窗口？", "仍然关闭", "取消");
+                    }
                     true
                 });
             })

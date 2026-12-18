@@ -49,7 +49,7 @@ pub struct Cache {
     /// 数据表 → 有缓存的记录（整表失效用）
     by_table: HashMap<String, HashSet<String>>,
     visiting: HashSet<(String, String)>,
-    exprs: HashMap<String, Result<formula::Expr, String>>,
+    exprs: HashMap<String, Result<std::rc::Rc<formula::Expr>, String>>,
     /// 字段级依赖图；字段定义变化时重建
     graph: Option<std::rc::Rc<DepGraph>>,
     /// 按条件查找的等值索引：(表, 字段) → 值文本 → 记录
@@ -389,7 +389,7 @@ impl Base {
     fn eval_formula(&self, t: &Table, rid: &str, f: &Field) -> FVal {
         let parsed = {
             let mut c = self.cache.borrow_mut();
-            c.exprs.entry(f.id.clone()).or_insert_with(|| formula::parse(&f.prop.expr)).clone()
+            c.exprs.entry(f.id.clone()).or_insert_with(|| formula::parse(&f.prop.expr).map(std::rc::Rc::new)).clone()
         };
         let e = match parsed {
             Ok(e) => e,
@@ -663,7 +663,7 @@ impl Base {
         }
         // 先算好每行的排序键再排（每行只求值一次，T3）
         let mut keyed: Vec<(Vec<SortKey>, String)> =
-            rids.iter().map(|r| (rules.iter().map(|(f, _)| self.sort_key(tid, r, f)).collect(), std::mem::take(&mut r.clone()))).collect();
+            rids.iter_mut().map(|r| (rules.iter().map(|(f, _)| self.sort_key(tid, r, f)).collect(), std::mem::take(r))).collect();
         keyed.sort_by(|a, b| {
             for (i, (_, desc)) in rules.iter().enumerate() {
                 let o = cmp_key(&a.0[i], &b.0[i], *desc);

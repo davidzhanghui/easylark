@@ -650,7 +650,7 @@ impl SheetEditor {
                 .border_b_1()
                 .border_color(t.border)
                 .bg(t.bg)
-                .child(Self::ib("c-exit", "sh-exit", "退出", false, t).on_click(Self::cmd("close", cx)))
+                .child(Self::ib("c-exit", "sh-exit", crate::i18n::tr("返回文档"), false, t).on_click(Self::cmd("close", cx)))
                 .child(Self::vsep(t).h(px(20.)))
                 .child(Self::ib("c-undo", "sh-undo", "撤销 ⌘Z", false, t).on_click(Self::cmd("undo", cx)))
                 .child(Self::ib("c-redo", "sh-redo", "重做 ⇧⌘Z", false, t).on_click(Self::cmd("redo", cx)))
@@ -694,7 +694,7 @@ impl SheetEditor {
                     .cursor_pointer()
                     .hover(|s| s.bg(t.hover))
                     .child(icon("sh-exit", 18., t.text))
-                    .child(div().text_size(px(15.)).child("退出"))
+                    .child(div().text_size(px(15.)).child(crate::i18n::tr("返回文档")))
                     .on_click(Self::cmd("close", cx)),
             )
             .child(Self::vsep(t))

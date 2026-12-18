@@ -241,7 +241,7 @@ impl BaseEditor {
                         cx.listener(move |_, ev: &MouseDownEvent, _, cx| {
                             if ev.modifiers.platform || ev.click_count >= 2 {
                                 cx.stop_propagation();
-                                cx.open_url(&url);
+                                crate::ui::open_external_url(&url, cx);
                             }
                         }),
                     )

@@ -79,6 +79,9 @@ struct Switcher {
     input: Entity<LineInput>,
     results: Vec<(String, String, String)>,
     selected: usize,
+    scroll: ScrollHandle,
+    search_gen: u64,
+    search_task: Option<Task<()>>,
     _sub: Subscription,
 }
 
@@ -88,6 +91,7 @@ struct MovePicker {
     input: Entity<LineInput>,
     targets: Vec<tree::MoveTarget>,
     selected: usize,
+    scroll: ScrollHandle,
     _sub: Subscription,
 }
 
@@ -228,6 +232,10 @@ pub struct Workspace {
     /// 设置面板里的「评论作者名」输入框
     author_input: Entity<LineInput>,
     palette: Option<(Entity<LineInput>, Subscription, usize)>,
+    palette_scroll: ScrollHandle,
+    exporting_backup: bool,
+    restoring_backup: bool,
+    pending_restore: Option<crate::backup::PendingRestore>,
     /// 快捷键面板（⌘/）
     shortcuts_panel: Option<shortcuts_panel::ShortcutsPanel>,
     slides: Option<(Vec<present::Slide>, usize)>,
@@ -614,6 +622,7 @@ impl Workspace {
     }
 
     pub fn close_embed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::objects::flush_dirty(true);
         self.embed = None;
         window.focus(&self.editor.focus_handle(cx));
         self.editor.update(cx, |_, cx| cx.notify());
@@ -621,22 +630,39 @@ impl Workspace {
     }
 
     pub fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut docs = store.list();
-        if docs.is_empty() {
-            let id = store.create(None, &seed::welcome());
-            store.set_kv("last_doc", &id);
-            docs = store.list();
-        }
-        let current = store
-            .get_kv("last_doc")
-            .filter(|id| docs.iter().any(|d| &d.id == id && !d.deleted))
-            .or_else(|| docs.iter().find(|d| !d.deleted).map(|d| d.id.clone()))
-            .unwrap_or_else(|| store.create(None, &DocContent::new_empty("")));
-        let docs = store.list();
-        let (content, corrupt) = store.load(&current).unwrap_or_else(|| (DocContent::new_empty(""), None));
+        let mut init_notice: Option<String> = None;
+        let (docs, current, content, corrupt, force_read_only) = match store.try_list() {
+            Ok(mut list) => {
+                if list.is_empty() {
+                    let id = store.create(None, &seed::welcome());
+                    store.set_kv("last_doc", &id);
+                    list = store.list();
+                }
+                let current = store
+                    .get_kv("last_doc")
+                    .filter(|id| list.iter().any(|d| &d.id == id && !d.deleted))
+                    .or_else(|| list.iter().find(|d| !d.deleted).map(|d| d.id.clone()))
+                    .unwrap_or_else(|| store.create(None, &DocContent::new_empty("")));
+                let list = store.list();
+                match store.load_detail(&current) {
+                    crate::store::DocLoad::Loaded(c) => (list, current, c, None, false),
+                    crate::store::DocLoad::Corrupt { content, corrupt } => (list, current, content, Some(corrupt), true),
+                    crate::store::DocLoad::ReadError(msg) | crate::store::DocLoad::CorruptBackupFailed(msg) => {
+                        init_notice = Some(msg.clone());
+                        (list, current, DocContent::corrupt_notice(&msg), None, true)
+                    }
+                    crate::store::DocLoad::NotFound => (list, current, DocContent::new_empty(""), None, false),
+                }
+            }
+            Err(e) => {
+                let msg = format!("读取文档列表失败：{e}。已进入只读保护模式");
+                init_notice = Some(msg.clone());
+                (vec![], String::new(), DocContent::corrupt_notice(&msg), None, true)
+            }
+        };
         let last_title = content.title();
         let editor = cx.new(|cx| Editor::new(store.clone(), current.clone(), content, cx));
-        if store.get_kv(&Self::read_mode_key(&current)).as_deref() == Some("1") {
+        if force_read_only || store.get_kv(&Self::read_mode_key(&current)).as_deref() == Some("1") {
             editor.update(cx, |e, cx| e.set_read_only(true, cx));
         }
         let css_theme = store.get_kv("css_theme").unwrap_or_default();
@@ -696,13 +722,12 @@ impl Workspace {
         let show_outline = store.get_kv("outline").as_deref() != Some("0");
         let author_input = cx.new(|cx| crate::line_input::LineInput::new("我", cx));
         author_input.update(cx, |i, cx| i.set_text(&crate::settings::author(), cx));
-        // 输入即生效；清空表示恢复默认「我」。写库放到后台线程，不阻塞打字
+        // 输入即生效；清空表示恢复默认「我」。直接走有序单写者队列，避免后台 spawn 乱序覆盖
         let author_sub = cx.subscribe(&author_input, |this, input, ev: &crate::line_input::InputEvent, cx| {
             if matches!(ev, crate::line_input::InputEvent::Submit { .. } | crate::line_input::InputEvent::Changed) {
                 let v = input.read(cx).text().trim().to_string();
-                let store = this.store.clone();
                 crate::settings::set_author_mem(&v);
-                cx.background_executor().spawn(async move { store.set_kv("author", &v) }).detach();
+                this.store.set_kv("author", &v);
             }
         });
         let ws = Workspace {
@@ -723,7 +748,7 @@ impl Workspace {
             doc_menu: None,
             move_picker: None,
             show_trash: false,
-            toast: corrupt.map(|c| corrupt_msg(&c)),
+            toast: init_notice.or_else(|| corrupt.map(|c| corrupt_msg(&c))),
             toast_kind: ToastKind::Info,
             toast_gen: 0,
             toast_task: None,
@@ -753,6 +778,10 @@ impl Workspace {
             comments_open: false,
             author_input,
             palette: None,
+            palette_scroll: ScrollHandle::new(),
+            exporting_backup: false,
+            restoring_backup: false,
+            pending_restore: crate::backup::pending_restore_info(),
             shortcuts_panel: None,
             slides: None,
             present_focus: cx.focus_handle(),
@@ -798,32 +827,42 @@ impl Workspace {
 
     /// 定期取走存储错误并提示（写入在后台线程，失败时界面层不会立刻知道；读失败、对象损坏也走这里）。
     fn poll_store_errors(cx: &mut Context<Self>) -> Task<()> {
-        cx.spawn(async move |this: WeakEntity<Workspace>, cx: &mut AsyncApp| loop {
-            cx.background_executor().timer(Duration::from_millis(1500)).await;
-            let alive = this.update(cx, |this, cx| {
-                if let Some(e) = this.store.take_error() {
-                    // 消息自带上下文（保存失败 / 读取失败 / 对象损坏…），多停留一会儿
-                    this.show_toast_for(e, 6000, cx);
-                }
-                if crate::updater::take_changed() {
-                    // 后台自动下载好新版本：未开「以后自动下载并安装更新」且当前未打开设置面板时，弹出决策框；
-                    // 开启了自动安装则不弹窗打扰，仅做轻提示并在侧栏显示蓝点徽标。
-                    if let crate::updater::State::Ready { release, .. } = crate::updater::state() {
-                        if this.update_notified.as_deref() != Some(release.version.as_str()) {
-                            this.update_notified = Some(release.version.clone());
-                            if crate::updater::auto_install_enabled(&this.store) {
-                                this.show_toast_for(format!("新版本 {} 已下载好，退出应用时将自动安装", release.version), 6000, cx);
-                            } else if !this.settings_open {
-                                this.update_dialog_open = true;
-                                this.update_notes_open = false;
+        cx.spawn(async move |this: WeakEntity<Workspace>, cx: &mut AsyncApp| {
+            let mut was_saved = true;
+            loop {
+                cx.background_executor().timer(Duration::from_millis(400)).await;
+                let alive = this.update(cx, |this, cx| {
+                    if let Some(e) = this.store.take_error() {
+                        // 消息自带上下文（保存失败 / 读取失败 / 对象损坏…），多停留一会儿
+                        this.show_toast_for(e, 6000, cx);
+                    } else if let Some(msg) = this.store.take_notice() {
+                        this.show_toast_ok(msg, cx);
+                    }
+                    let now_saved = this.editor.read(cx).is_saved();
+                    if now_saved != was_saved || !now_saved {
+                        was_saved = now_saved;
+                        cx.notify();
+                    }
+                    if crate::updater::take_changed() {
+                        // 后台自动下载好新版本：未开「以后自动下载并安装更新」且当前未打开设置面板时，弹出决策框；
+                        // 开启了自动安装则不弹窗打扰，仅做轻提示并在侧栏显示蓝点徽标。
+                        if let crate::updater::State::Ready { release, .. } = crate::updater::state() {
+                            if this.update_notified.as_deref() != Some(release.version.as_str()) {
+                                this.update_notified = Some(release.version.clone());
+                                if crate::updater::auto_install_enabled(&this.store) {
+                                    this.show_toast_for(format!("新版本 {} 已下载好，退出应用时将自动安装", release.version), 6000, cx);
+                                } else if !this.settings_open {
+                                    this.update_dialog_open = true;
+                                    this.update_notes_open = false;
+                                }
                             }
                         }
+                        cx.notify();
                     }
-                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
                 }
-            });
-            if alive.is_err() {
-                break;
             }
         })
     }
@@ -930,11 +969,15 @@ impl Workspace {
     }
 
     fn apply_read_mode(&mut self, cx: &mut Context<Self>) {
-        let on = self.store.get_kv(&Self::read_mode_key(&self.current)).as_deref() == Some("1");
+        let on = self.store.is_doc_blocked(&self.current) || self.store.get_kv(&Self::read_mode_key(&self.current)).as_deref() == Some("1");
         self.editor.update(cx, |e, cx| e.set_read_only(on, cx));
     }
 
     fn toggle_read_mode(&mut self, _: &ToggleReadMode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.store.is_doc_blocked(&self.current) {
+            self.show_toast_for("当前文档处于只读保护状态，无法解除只读".into(), 4000, cx);
+            return;
+        }
         let on = !self.editor.read(cx).is_read_only();
         self.editor.update(cx, |e, cx| {
             if on {
@@ -954,12 +997,20 @@ impl Workspace {
             window.focus(&self.editor.focus_handle(cx));
             return;
         }
-        let Some((content, corrupt)) = self.store.load(id) else {
-            self.show_toast("文档无法打开".into(), cx);
-            return;
+        let (content, corrupt) = match self.store.load_detail(id) {
+            crate::store::DocLoad::Loaded(c) => (c, None),
+            crate::store::DocLoad::Corrupt { content, corrupt } => (content, Some(corrupt)),
+            crate::store::DocLoad::ReadError(e) | crate::store::DocLoad::CorruptBackupFailed(e) => {
+                self.show_toast_for(format!("文档无法打开：{e}"), 5000, cx);
+                return;
+            }
+            crate::store::DocLoad::NotFound => {
+                self.show_toast("文档无法打开".into(), cx);
+                return;
+            }
         };
         if let Some(c) = corrupt {
-            self.show_toast(corrupt_msg(&c), cx);
+            self.show_toast_for(corrupt_msg(&c), 6000, cx);
         }
         self.last_title = content.title();
         self.current = id.to_string();
@@ -1238,23 +1289,37 @@ impl Workspace {
 
     /// 导出完整备份（数据库 + assets）为一个 zip。
     fn export_backup(&mut self, _: &ExportBackup, _: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |e, cx| e.save_now(cx));
-        crate::objects::flush_dirty(true);
+        if self.exporting_backup {
+            self.show_toast("正在导出备份，请稍候…".into(), cx);
+            return;
+        }
+        self.exporting_backup = true;
         let name = format!("轻雀备份-{}.zip", chrono::Local::now().format("%Y-%m-%d-%H%M"));
         let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
         let store = self.store.clone();
         cx.spawn(async move |this: WeakEntity<Workspace>, cx: &mut AsyncApp| {
-            let Ok(Ok(Some(path))) = rx.await else { return };
-            this.update(cx, |this, cx| this.show_toast("正在导出备份…".into(), cx)).ok();
+            let Ok(Ok(Some(path))) = rx.await else {
+                this.update(cx, |this, _| this.exporting_backup = false).ok();
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.editor.update(cx, |e, cx| e.save_now(cx));
+                crate::objects::flush_dirty(true);
+                this.show_toast("正在导出备份…".into(), cx);
+            })
+            .ok();
             let dest = path.clone();
             let res = cx.background_spawn(async move { crate::backup::export(&store, &dest) }).await;
-            this.update(cx, |this, cx| match res {
-                Ok(s) => {
-                    this.show_toast(format!("备份完成：{} 个文件，{:.1} MB", s.files, s.bytes as f64 / 1048576.0), cx);
-                    cx.reveal_path(&path);
+            this.update(cx, |this, cx| {
+                this.exporting_backup = false;
+                match res {
+                    Ok(s) => {
+                        this.show_toast(format!("备份完成：{} 个文件，{:.1} MB", s.files, s.bytes as f64 / 1048576.0), cx);
+                        cx.reveal_path(&path);
+                    }
+                    Err(e) => this.show_toast_for(format!("备份失败：{e:#}"), 5000, cx),
                 }
-                Err(e) => this.show_toast_for(format!("备份失败：{e:#}"), 5000, cx),
             })
             .ok();
         })
@@ -1263,40 +1328,54 @@ impl Workspace {
 
     /// 选一个备份 zip，校验后放入待恢复目录；重启轻雀后生效（旧数据会保留在 recovery/ 下）。
     fn restore_backup(&mut self, _: &RestoreBackup, _: &mut Window, cx: &mut Context<Self>) {
+        if self.restoring_backup {
+            self.show_toast("正在校验备份，请稍候…".into(), cx);
+            return;
+        }
+        self.restoring_backup = true;
         let rx =
             cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("恢复".into()), ..Default::default() });
         cx.spawn(async move |this: WeakEntity<Workspace>, cx: &mut AsyncApp| {
-            let Ok(Ok(Some(paths))) = rx.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
+            let Ok(Ok(Some(paths))) = rx.await else {
+                this.update(cx, |this, _| this.restoring_backup = false).ok();
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                this.update(cx, |this, _| this.restoring_backup = false).ok();
+                return;
+            };
             this.update(cx, |this, cx| this.show_toast("正在校验备份…".into(), cx)).ok();
             let res = cx.background_spawn(async move { crate::backup::stage_restore(&path) }).await;
-            this.update(cx, |this, cx| match res {
-                Ok(()) => this.show_toast_for("备份已就绪：请退出并重新打开轻雀完成恢复（当前数据会保留在 recovery/ 目录）".into(), 12000, cx),
-                Err(e) => this.show_toast_for(format!("恢复失败：{e:#}"), 5000, cx),
+            this.update(cx, |this, cx| {
+                this.restoring_backup = false;
+                match res {
+                    Ok(()) => {
+                        this.pending_restore = crate::backup::pending_restore_info();
+                        this.show_toast_for("备份已就绪：点击顶部横幅「立即重启恢复」或退出重开即可恢复".into(), 10000, cx);
+                        cx.notify();
+                    }
+                    Err(e) => this.show_toast_for(format!("恢复失败：{e:#}"), 5000, cx),
+                }
             })
             .ok();
         })
         .detach();
     }
 
-    fn import_md(&mut self, _: &ImportMarkdown, _: &mut Window, cx: &mut Context<Self>) {
+    fn import_md(&mut self, _: &ImportMarkdown, window: &mut Window, cx: &mut Context<Self>) {
         let parent = self.docs.iter().find(|d| d.id == self.current && !d.deleted).map(|d| d.id.clone());
-        self.import_md_into(parent, cx);
+        self.import_md_into(parent, window, cx);
     }
 
     /// 弹出文件选择框，将选中的 Markdown / 飞书 DocxXML 导入到指定父文档下（`None` 为根目录）。
-    fn import_md_into(&mut self, parent: Option<String>, cx: &mut Context<Self>) {
+    fn import_md_into(&mut self, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let wh = window.window_handle();
         let rx =
             cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("导入".into()), ..Default::default() });
         cx.spawn(async move |this: WeakEntity<Workspace>, cx: &mut AsyncApp| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                cx.update(|cx| {
-                    let Some(window) = cx.active_window() else { return };
-                    window
-                        .update(cx, |_, window, cx| {
-                            this.update(cx, |this, cx| this.import_files(paths, parent, window, cx)).ok();
-                        })
-                        .ok();
+                wh.update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| this.import_files(paths, parent, window, cx)).ok();
                 })
                 .ok();
             }
@@ -1306,18 +1385,31 @@ impl Workspace {
 
     /// 从外部拖入侧边栏的 Markdown / DocxXML 文件：仅挑选支持的扩展名导入到对应父文档下。
     fn import_external_paths(&mut self, paths: Vec<std::path::PathBuf>, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let mut skipped = 0usize;
         let matched: Vec<std::path::PathBuf> = paths
             .into_iter()
             .filter(|p| {
-                p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "xml"))
+                let ok =
+                    p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "xml"));
+                if !ok {
+                    skipped += 1;
+                }
+                ok
             })
             .collect();
-        if !matched.is_empty() {
-            self.import_files(matched, parent, window, cx);
+        if matched.is_empty() {
+            if skipped > 0 {
+                self.show_toast("仅支持导入 .md / .markdown / .xml 文件".into(), cx);
+            }
+            return;
         }
+        self.import_files(matched, parent, window, cx);
     }
 
     fn import_files(&mut self, paths: Vec<std::path::PathBuf>, parent: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
         // 校验父文档仍然有效（未删除），批量导入的全部文件都放到同一个父文档下，避免相互嵌套
         let parent = parent.filter(|pid| self.docs.iter().any(|d| &d.id == pid && !d.deleted));
         let parent_title = parent.as_ref().and_then(|pid| self.docs.iter().find(|d| &d.id == pid)).map(|d| {
@@ -1327,51 +1419,97 @@ impl Workspace {
                 d.title.trim().to_string()
             }
         });
-        let mut n = 0;
-        let mut failed = vec![];
-        for p in paths {
-            let Ok(s) = std::fs::read_to_string(&p) else { continue };
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("导入的文档").to_string();
-            // 飞书 / quiet.md 的 DocxXML
-            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) {
-                match crate::docxml::import(&s) {
-                    Ok(mut blocks) => {
-                        if blocks[0].text.is_empty() {
-                            blocks[0].text = crate::model::RichText::plain(stem);
+        let store = self.store.clone();
+        let wh = window.window_handle();
+        let parent_for_bg = parent.clone();
+        self.editor.update(cx, |e, cx| e.save_now(cx));
+        self.show_toast("正在导入文档…".into(), cx);
+        cx.spawn(async move |this: WeakEntity<Workspace>, cx: &mut AsyncApp| {
+            let (ids, failed) = cx
+                .background_spawn(async move {
+                    let mut parsed = Vec::new();
+                    let mut failed = Vec::new();
+                    for p in paths {
+                        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("未知文件").to_string();
+                        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("导入的文档").to_string();
+                        let s = match std::fs::read_to_string(&p) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                failed.push(format!("{name}：{e}"));
+                                continue;
+                            }
+                        };
+                        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) {
+                            match crate::docxml::import(&s) {
+                                Ok(mut blocks) => {
+                                    if blocks[0].text.is_empty() {
+                                        blocks[0].text = crate::model::RichText::plain(stem);
+                                    }
+                                    parsed.push(DocContent::from_blocks(blocks));
+                                }
+                                Err(e) => failed.push(format!("{name}：{e}")),
+                            }
+                            continue;
                         }
-                        self.create_doc(parent.clone(), DocContent::from_blocks(blocks), window, cx);
-                        n += 1;
+                        let mut blocks = convert::md_to_blocks(&s);
+                        if let Some(first) = blocks.first() {
+                            if first.kind == (BlockKind::Heading { level: 1 }) {
+                                let mut t = blocks.remove(0);
+                                t.kind = BlockKind::Title;
+                                blocks.insert(0, t);
+                            }
+                        }
+                        if blocks.first().is_none_or(|b| b.kind != BlockKind::Title) {
+                            blocks.insert(0, crate::model::Block::new(BlockKind::Title, crate::model::RichText::plain(stem)));
+                        }
+                        parsed.push(DocContent::from_blocks(blocks));
                     }
-                    Err(e) => failed.push(format!("{stem}：{e}")),
-                }
-                continue;
-            }
-            let mut blocks = convert::md_to_blocks(&s);
-            // 首个一级标题作为文档标题
-            if let Some(first) = blocks.first() {
-                if first.kind == (BlockKind::Heading { level: 1 }) {
-                    let mut t = blocks.remove(0);
-                    t.kind = BlockKind::Title;
-                    blocks.insert(0, t);
-                }
-            }
-            if blocks.first().is_none_or(|b| b.kind != BlockKind::Title) {
-                blocks.insert(0, crate::model::Block::new(BlockKind::Title, crate::model::RichText::plain(stem)));
-            }
-            self.create_doc(parent.clone(), DocContent::from_blocks(blocks), window, cx);
-            n += 1;
-        }
-        if let Some(first) = failed.first() {
-            self.show_toast_for(format!("有 {} 个文件没能导入（{first}）", failed.len()), 6000, cx);
-        } else if n > 0 {
-            let msg = match (crate::i18n::english(), parent_title) {
-                (false, Some(pt)) => format!("已导入 {n} 篇文档到「{pt}」下"),
-                (false, None) => format!("已导入 {n} 篇文档"),
-                (true, Some(pt)) => format!("Imported {n} document(s) into “{pt}”"),
-                (true, None) => format!("Imported {n} document(s)"),
-            };
-            self.show_toast(msg, cx);
-        }
+                    let ids = match store.create_batch(parent_for_bg.as_deref(), parsed) {
+                        Ok(ids) => ids,
+                        Err(e) => {
+                            failed.insert(0, format!("写入数据库失败：{e}"));
+                            vec![]
+                        }
+                    };
+                    (ids, failed)
+                })
+                .await;
+            wh.update(cx, |_, window, cx| {
+                this.update(cx, |this, cx| {
+                    let n = ids.len();
+                    if let Some(p) = &parent {
+                        if n > 0 {
+                            this.expanded.insert(p.clone());
+                        }
+                    }
+                    if n > 0 {
+                        this.reload_docs();
+                    }
+                    if let Some(first_id) = ids.first() {
+                        this.open_doc(first_id, window, cx);
+                    }
+                    if let Some(first_err) = failed.first() {
+                        let msg = if n > 0 {
+                            format!("已导入 {n} 篇，{} 个文件失败（{first_err}）", failed.len())
+                        } else {
+                            format!("导入失败：有 {} 个文件没能导入（{first_err}）", failed.len())
+                        };
+                        this.show_toast_for(msg, 6000, cx);
+                    } else if n > 0 {
+                        let msg = match (crate::i18n::english(), parent_title) {
+                            (false, Some(pt)) => format!("已导入 {n} 篇文档到「{pt}」下"),
+                            (false, None) => format!("已导入 {n} 篇文档"),
+                            (true, Some(pt)) => format!("Imported {n} document(s) into “{pt}”"),
+                            (true, None) => format!("Imported {n} document(s)"),
+                        };
+                        this.show_toast(msg, cx);
+                    }
+                })
+                .ok();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn about(&mut self, _: &About, _: &mut Window, cx: &mut Context<Self>) {
@@ -1394,17 +1532,24 @@ impl Workspace {
         }
         self.editor.update(cx, |e, cx| e.save_now(cx));
         let input = cx.new(|cx| LineInput::new("搜索文档标题或正文…", cx));
-        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Changed => this.refresh_switcher(cx),
+        let sub = cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Changed => {
+                if input.read(cx).is_composing() {
+                    return;
+                }
+                this.refresh_switcher(cx);
+            }
             InputEvent::Up => {
                 if let Some(s) = &mut this.switcher {
                     s.selected = s.selected.saturating_sub(1);
+                    s.scroll.scroll_to_item(s.selected);
                     cx.notify();
                 }
             }
             InputEvent::Down => {
                 if let Some(s) = &mut this.switcher {
                     s.selected = (s.selected + 1).min(s.results.len().saturating_sub(1));
+                    s.scroll.scroll_to_item(s.selected);
                     cx.notify();
                 }
             }
@@ -1418,24 +1563,41 @@ impl Workspace {
             InputEvent::Cancel => this.close_switcher(window, cx),
         });
         window.focus(&input.focus_handle(cx));
-        self.switcher = Some(Switcher { input, results: vec![], selected: 0, _sub: sub });
+        self.switcher = Some(Switcher { input, results: vec![], selected: 0, scroll: ScrollHandle::new(), search_gen: 0, search_task: None, _sub: sub });
         self.refresh_switcher(cx);
     }
 
     fn refresh_switcher(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = &self.switcher else { return };
-        let q = s.input.read(cx).text();
-        let results = if q.trim().is_empty() {
+        let Some(s) = &mut self.switcher else { return };
+        let q = s.input.read(cx).text().trim().to_string();
+        s.search_gen += 1;
+        let gen = s.search_gen;
+        s.scroll.scroll_to_item(0);
+        if q.is_empty() {
+            s.search_task = None;
             let mut recent: Vec<&DocMeta> = self.docs.iter().filter(|d| !d.deleted).collect();
             recent.sort_by_key(|d| std::cmp::Reverse(d.updated));
-            recent.into_iter().take(12).map(|d| (d.id.clone(), d.title.clone(), String::new())).collect()
-        } else {
-            self.store.search(q.trim(), 30)
-        };
-        let s = self.switcher.as_mut().unwrap();
-        s.results = results;
-        s.selected = 0;
-        cx.notify();
+            s.results = recent.into_iter().take(12).map(|d| (d.id.clone(), d.title.clone(), String::new())).collect();
+            s.selected = 0;
+            cx.notify();
+            return;
+        }
+        let store = self.store.clone();
+        s.search_task = Some(cx.spawn(async move |this: WeakEntity<Workspace>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(Duration::from_millis(120)).await;
+            let results = cx.background_spawn(async move { store.search_with_reader(&q, 30) }).await;
+            this.update(cx, |this, cx| {
+                if let Some(s) = &mut this.switcher {
+                    if s.search_gen == gen {
+                        s.results = results;
+                        s.selected = 0;
+                        s.scroll.scroll_to_item(0);
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        }));
     }
 
     fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1498,12 +1660,14 @@ impl Workspace {
             InputEvent::Up => {
                 if let Some(p) = &mut this.move_picker {
                     p.selected = p.selected.saturating_sub(1);
+                    p.scroll.scroll_to_item(p.selected);
                     cx.notify();
                 }
             }
             InputEvent::Down => {
                 if let Some(p) = &mut this.move_picker {
                     p.selected = (p.selected + 1).min(p.targets.len().saturating_sub(1));
+                    p.scroll.scroll_to_item(p.selected);
                     cx.notify();
                 }
             }
@@ -1523,7 +1687,7 @@ impl Workspace {
             InputEvent::Cancel => this.close_move_picker(window, cx),
         });
         window.focus(&input.focus_handle(cx));
-        self.move_picker = Some(MovePicker { doc_id, input, targets: vec![], selected: 0, _sub: sub });
+        self.move_picker = Some(MovePicker { doc_id, input, targets: vec![], selected: 0, scroll: ScrollHandle::new(), _sub: sub });
         self.refresh_move_picker(cx);
     }
 
@@ -1534,6 +1698,7 @@ impl Workspace {
         let p = self.move_picker.as_mut().unwrap();
         p.targets = targets;
         p.selected = p.targets.iter().position(|t| !t.is_current).unwrap_or(0);
+        p.scroll.scroll_to_item(p.selected);
         cx.notify();
     }
 
@@ -1544,13 +1709,15 @@ impl Workspace {
         }
     }
 
-    fn render_move_picker(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_move_picker(&self, t: &Theme, vp_h: Pixels, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let p = self.move_picker.as_ref()?;
         let q = p.input.read(cx).text();
         let searching = !q.trim().is_empty();
         let doc_title = self.doc_display_title(&p.doc_id);
         let doc_id = p.doc_id.clone();
         let heading = if crate::i18n::english() { format!("Move “{doc_title}” to…") } else { format!("将「{doc_title}」移动到…") };
+        let top_pad = if vp_h < px(600.) { px(28.) } else { px(110.) };
+        let list_max_h = (vp_h - top_pad - px(130.)).max(px(140.)).min(px(400.));
         Some(
             div()
                 .absolute()
@@ -1559,7 +1726,7 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .items_center()
-                .pt(px(110.))
+                .pt(top_pad)
                 .occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.close_move_picker(w, cx)))
                 .child(
@@ -1603,8 +1770,9 @@ impl Workspace {
                         .child(
                             div()
                                 .id("mp-results")
-                                .max_h(px(400.))
+                                .max_h(list_max_h)
                                 .overflow_y_scroll()
+                                .track_scroll(&p.scroll)
                                 .p(px(6.))
                                 .when(p.targets.is_empty(), |d| {
                                     d.child(div().px_3().py_4().text_size(px(13.)).text_color(t.text_muted).child(crate::i18n::tr("没有可移动的目标位置")))
@@ -1733,9 +1901,9 @@ impl Workspace {
                             this.doc_menu = None;
                             this.create_doc(Some(id1.clone()), DocContent::new_empty(""), w, cx);
                         })))
-                        .child(item("ctx-imp", "upload", "导入 Markdown 到此文档下…").on_click(cx.listener(move |this, _, _, cx| {
+                        .child(item("ctx-imp", "upload", "导入 Markdown 到此文档下…").on_click(cx.listener(move |this, _, w, cx| {
                             this.doc_menu = None;
-                            this.import_md_into(Some(id2.clone()), cx);
+                            this.import_md_into(Some(id2.clone()), w, cx);
                             cx.notify();
                         })))
                         .child(sep())
@@ -2295,10 +2463,11 @@ impl Workspace {
             )
     }
 
-    fn render_topbar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_topbar(&self, t: &Theme, sidebar_hidden: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let chars = self.editor.update(cx, |e, _| e.char_count());
         let editor = self.editor.read(cx);
         let saved = editor.is_saved();
+        let save_failed = editor.save_has_failed();
         let read_only = editor.is_read_only();
         // 面包屑：祖先文档
         let mut crumbs: Vec<(String, String)> = Vec::new();
@@ -2312,7 +2481,6 @@ impl Workspace {
             }
         }
         let title = editor.content.title();
-        let sidebar_hidden = !self.show_sidebar || self.focus_mode;
         div()
             .h(px(52.))
             .flex_none()
@@ -2393,8 +2561,20 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, w, cx| this.toggle_read_mode(&ToggleReadMode, w, cx))),
                         )
                     })
-                    .child(div().size(px(6.)).rounded_full().bg(if saved { t.fg_palette[4] } else { t.fg_palette[2] }))
-                    .child(crate::i18n::tr(if saved { "已保存到本地" } else { "保存中…" }))
+                    .child(div().size(px(6.)).rounded_full().bg(if save_failed {
+                        t.fg_palette[1]
+                    } else if saved {
+                        t.fg_palette[4]
+                    } else {
+                        t.fg_palette[2]
+                    }))
+                    .child(crate::i18n::tr(if save_failed {
+                        "保存失败"
+                    } else if saved {
+                        "已保存到本地"
+                    } else {
+                        "保存中…"
+                    }))
                     .child(div().text_color(t.border_strong).child("·"))
                     .child(if crate::i18n::english() {
                         format!("{} char{}", fmt_num(chars), if chars == 1 { "" } else { "s" })
@@ -2909,9 +3089,82 @@ impl Workspace {
             )
     }
 
-    fn render_switcher(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_pending_restore_banner(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let info = self.pending_restore.as_ref()?;
+        let summary = if crate::i18n::english() {
+            format!("Backup ready (v{}) — restart to restore (current data is preserved in recovery/)", info.app_version)
+        } else {
+            format!("待恢复备份已就绪（v{}）：重启后生效，期间修改将归档保留在 recovery/ 目录", info.app_version)
+        };
+        Some(
+            div()
+                .flex_none()
+                .px(px(14.))
+                .py(px(6.))
+                .bg(t.hover)
+                .border_b_1()
+                .border_color(t.border)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .text_size(px(12.5))
+                .child(div().flex_1().min_w(px(0.)).text_color(t.text).whitespace_nowrap().overflow_hidden().text_ellipsis().child(summary))
+                .child(
+                    div()
+                        .id("restore-now")
+                        .px(px(10.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(t.accent)
+                        .text_color(gpui::white())
+                        .cursor_pointer()
+                        .child(crate::i18n::tr("立即重启恢复"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.editor.update(cx, |e, _| e.save_now_queued());
+                            crate::flush_all();
+                            if let Some(s) = crate::store::global() {
+                                s.shutdown();
+                            }
+                            if let Some(bundle) = crate::updater::current_bundle() {
+                                let _ = std::process::Command::new("/usr/bin/open").args(["-n", "--"]).arg(&bundle).spawn();
+                                cx.quit();
+                            } else {
+                                this.show_toast_for("当前为开发模式，请退出后重新运行以完成恢复".into(), 6000, cx);
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .id("restore-cancel")
+                        .px(px(10.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(t.border)
+                        .text_color(t.text_secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.panel_bg))
+                        .child(crate::i18n::tr("取消恢复"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            match crate::backup::cancel_restore() {
+                                Ok(()) => {
+                                    this.pending_restore = None;
+                                    this.show_toast("已取消待恢复备份".into(), cx);
+                                }
+                                Err(e) => this.show_toast_for(format!("取消恢复失败：{e:#}"), 5000, cx),
+                            }
+                            cx.notify();
+                        })),
+                ),
+        )
+    }
+
+    fn render_switcher(&self, t: &Theme, vp_h: Pixels, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let s = self.switcher.as_ref()?;
         let q = s.input.read(cx).text();
+        let top_pad = if vp_h < px(600.) { px(28.) } else { px(110.) };
+        let list_max_h = (vp_h - top_pad - px(130.)).max(px(140.)).min(px(420.));
         Some(
             div()
                 .absolute()
@@ -2920,7 +3173,7 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .items_center()
-                .pt(px(110.))
+                .pt(top_pad)
                 .occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, w, cx| this.close_switcher(w, cx)))
                 .child(
@@ -2951,14 +3204,15 @@ impl Workspace {
                         .child(
                             div()
                                 .id("sw-results")
-                                .max_h(px(420.))
+                                .max_h(list_max_h)
                                 .overflow_y_scroll()
+                                .track_scroll(&s.scroll)
                                 .p(px(6.))
                                 .when(s.results.is_empty(), |d| {
                                     d.child(div().px_3().py_4().text_size(px(13.)).text_color(t.text_muted).child(if q.trim().is_empty() {
-                                        "还没有文档"
+                                        crate::i18n::tr("还没有文档")
                                     } else {
-                                        "没有找到匹配的文档"
+                                        crate::i18n::tr("没有找到匹配的文档")
                                     }))
                                 })
                                 .when(q.trim().is_empty() && !s.results.is_empty(), |d| {
@@ -2993,7 +3247,7 @@ impl Workspace {
                                                         .whitespace_nowrap()
                                                         .overflow_hidden()
                                                         .text_ellipsis()
-                                                        .child(if title.is_empty() { "未命名文档".to_string() } else { title.clone() }),
+                                                        .child(if title.is_empty() { crate::i18n::tr("未命名文档").to_string() } else { title.clone() }),
                                                 )
                                                 .when(!snippet.is_empty(), |d| {
                                                     d.child(
@@ -3204,9 +3458,23 @@ impl Render for Workspace {
             window.on_next_frame(move |window, _| window.focus(&handle));
         }
         let t = theme(cx).clone();
-        let show_sidebar = self.show_sidebar && !self.focus_mode;
-        let show_outline = self.show_outline && !self.focus_mode;
-        let comments_open = self.comments_open && !self.focus_mode;
+        let vp = window.viewport_size();
+        let mut show_sidebar = self.show_sidebar && !self.focus_mode;
+        let mut show_outline = self.show_outline && !self.focus_mode;
+        let mut comments_open = self.comments_open && !self.focus_mode;
+        // 窄窗口自适应：优先保住正文至少 380px，仅在本帧视图层面临时收起辅助栏（不改写用户偏好）
+        let min_body = px(380.);
+        let side_total =
+            |sb: bool, ol: bool, cm: bool| (if sb { px(256.) } else { px(0.) }) + (if ol { px(220.) } else { px(0.) }) + (if cm { px(280.) } else { px(0.) });
+        if side_total(show_sidebar, show_outline, comments_open) + min_body > vp.width {
+            show_outline = false;
+        }
+        if side_total(show_sidebar, show_outline, comments_open) + min_body > vp.width {
+            comments_open = false;
+        }
+        if side_total(show_sidebar, show_outline, comments_open) + min_body > vp.width {
+            show_sidebar = false;
+        }
         div()
             .key_context("Workspace")
             .size_full()
@@ -3244,7 +3512,10 @@ impl Render for Workspace {
                         || this.template_picker.is_some()
                         || this.base_picker.is_some()
                         || this.doc_menu.is_some()
-                        || this.move_picker.is_some())
+                        || this.move_picker.is_some()
+                        || this.about
+                        || this.shortcuts_panel.is_some()
+                        || this.more_menu)
                 {
                     if this.confirm.take().is_some() || this.move_picker.take().is_some() {
                         window.focus(&this.editor.focus_handle(cx));
@@ -3254,6 +3525,9 @@ impl Render for Workspace {
                     this.template_picker = None;
                     this.base_picker = None;
                     this.doc_menu = None;
+                    this.about = false;
+                    this.shortcuts_panel = None;
+                    this.more_menu = false;
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -3278,35 +3552,43 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_welcome))
             .when(show_sidebar, |d| d.child(self.render_sidebar(&t, cx)))
             .child(
-                div().flex_1().min_w(px(0.)).h_full().flex().flex_col().child(self.render_topbar(&t, cx)).child(
-                    div()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .flex()
-                        .flex_row()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .h_full()
-                                .relative()
-                                .child(self.editor.clone())
-                                // 提示条盖在正文区上方居中（不含侧栏），和飞书一致
-                                .children(self.render_toast(&t)),
-                        )
-                        .when(show_outline, |d| d.child(self.render_outline(&t, cx)))
-                        .when(comments_open, |d| d.child(self.render_comments_sidebar(&t, cx))),
-                ),
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .children(self.render_pending_restore_banner(&t, cx))
+                    .child(self.render_topbar(&t, !show_sidebar, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .flex()
+                            .flex_row()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .h_full()
+                                    .relative()
+                                    .child(self.editor.clone())
+                                    // 提示条盖在正文区上方居中（不含侧栏），和飞书一致
+                                    .children(self.render_toast(&t)),
+                            )
+                            .when(show_outline, |d| d.child(self.render_outline(&t, cx)))
+                            .when(comments_open, |d| d.child(self.render_comments_sidebar(&t, cx))),
+                    ),
             )
-            .children(self.render_switcher(&t, cx))
-            .children(self.render_move_picker(&t, cx))
+            .children(self.render_switcher(&t, vp.height, cx))
+            .children(self.render_move_picker(&t, vp.height, cx))
             .children(self.render_doc_menu(&t, cx))
             .when(self.about, |d| d.child(self.render_about(&t, cx)))
             .when(self.template_picker.is_some(), |d| d.child(self.render_templates(&t, cx)))
             .children(self.render_base_picker(&t, cx))
             .when(self.settings_open, |d| d.child(self.render_settings(&t, cx)))
             .when(self.update_dialog_open, |d| d.child(self.render_update_dialog(&t, cx)))
-            .children(self.render_palette(&t, cx))
+            .children(self.render_palette(&t, vp.height, cx))
             .children(self.render_shortcuts_panel(&t, cx))
             .children(self.render_confirm(&t, cx))
             .children(self.render_present(window, cx))

@@ -75,13 +75,8 @@ fn load_custom() -> BTreeMap<String, String> {
 
 fn save_custom(custom: &BTreeMap<String, String>) -> std::io::Result<()> {
     let p = path();
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // 先写临时文件再改名：写一半崩溃也不会留下坏文件
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(custom).unwrap_or_default())?;
-    std::fs::rename(tmp, p)
+    let bytes = serde_json::to_vec_pretty(custom).map_err(std::io::Error::other)?;
+    crate::store::write_atomic(&p, &bytes)
 }
 
 /// 在 `main.rs` 绑定完全部按键之后调用。

@@ -22,9 +22,12 @@ pub struct Page {
     pub simplified: usize,
 }
 
+/// 解压后的单页 XML 上限（16 MiB，防止 draw.io 压缩炸弹）。
+const MAX_DRAWIO_BYTES: usize = 16 * 1024 * 1024;
+
 /// 是不是 draw.io 文件内容。
 pub fn is_drawio(text: &str) -> bool {
-    let head = &text[..text.len().min(4096)];
+    let head = &text[..text.floor_char_boundary(4096)];
     head.contains("<mxfile") || head.contains("<mxGraphModel")
 }
 
@@ -65,7 +68,11 @@ fn inflate(s: &str) -> Option<String> {
     use std::io::Read;
     let bytes = base64::engine::general_purpose::STANDARD.decode(s.split_whitespace().collect::<String>()).ok()?;
     let mut out = String::new();
-    flate2::read::DeflateDecoder::new(&bytes[..]).read_to_string(&mut out).ok()?;
+    let mut dec = flate2::read::DeflateDecoder::new(&bytes[..]).take(MAX_DRAWIO_BYTES as u64 + 1);
+    dec.read_to_string(&mut out).ok()?;
+    if out.len() > MAX_DRAWIO_BYTES {
+        return None;
+    }
     Some(url_decode(&out))
 }
 
@@ -75,7 +82,7 @@ fn url_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 i += 3;
                 continue;
@@ -112,7 +119,8 @@ fn color(v: Option<&String>) -> Option<Option<Col>> {
     }
     let hex = v.strip_prefix('#')?;
     let hex = if hex.len() == 3 { hex.chars().flat_map(|c| [c, c]).collect::<String>() } else { hex.to_string() };
-    u32::from_str_radix(&hex[..6.min(hex.len())], 16).ok().map(|c| Some(Col::rgb(c)))
+    let end = hex.floor_char_boundary(6);
+    u32::from_str_radix(&hex[..end], 16).ok().map(|c| Some(Col::rgb(c)))
 }
 
 /// 标签文字：html=1 时去掉标签、换行标签转换行、解实体。
@@ -525,6 +533,9 @@ mod tests {
         assert_eq!(pages[0].doc.els[0].text, "压缩页");
         assert_eq!(pages[1].name, "二");
         assert!(is_drawio(&file));
+        assert!(!is_drawio(&"中".repeat(2000)));
+        assert_eq!(url_decode("%中A%41"), "%中AA");
+        assert!(color(Some(&"#中文1234".to_string())).is_none());
         assert!(import("<root/>", false).is_err());
     }
 }

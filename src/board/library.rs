@@ -864,7 +864,7 @@ impl BoardEditor {
                     d.cursor_pointer()
                         .hover(|s| s.text_color(t.accent))
                         .tooltip(move |_, cx| cx.new(|_| Tooltip(url.into())).into())
-                        .on_click(move |_, _, cx| cx.open_url(url))
+                        .on_click(move |_, _, cx| crate::ui::open_external_url(url, cx))
                 })
         });
         Some(

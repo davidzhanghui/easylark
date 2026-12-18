@@ -13,8 +13,9 @@ use crate::model::DocContent;
 use anyhow::Result;
 use rusqlite::{params, Connection, OptionalExtension, Params, Row};
 use std::collections::{HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -82,6 +83,7 @@ type Job = Box<dyn FnOnce(&mut Connection) -> rusqlite::Result<()> + Send>;
 struct Queue {
     jobs: VecDeque<(Option<String>, Job)>,
     busy: bool,
+    shutdown: bool,
 }
 
 /// 后台写线程。
@@ -90,11 +92,21 @@ struct Writer {
     cv: Condvar,
     /// 写线程已退出（正常情况下不会发生；置位后 `write` 直接报错、`flush` 不再等待）
     dead: AtomicBool,
+    /// 应用正常退出发起有序关闭
+    shutting_down: AtomicBool,
+    /// 累计写库失败 / panic 次数（供 flush_all 判断是否有写失败）
+    write_errors: AtomicU64,
 }
 
 impl Writer {
     fn new() -> Self {
-        Writer { q: Mutex::new(Queue::default()), cv: Condvar::new(), dead: AtomicBool::new(false) }
+        Writer {
+            q: Mutex::new(Queue::default()),
+            cv: Condvar::new(),
+            dead: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            write_errors: AtomicU64::new(0),
+        }
     }
 }
 
@@ -126,13 +138,73 @@ fn panic_message(p: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// 清洗文件名片段，仅保留安全 ASCII 字符。
+pub fn sanitize_filename_part(s: &str) -> String {
+    let clean: String = s.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') { c } else { '_' }).collect();
+    if clean.is_empty() {
+        "item".into()
+    } else {
+        clean
+    }
+}
+
+/// 原子写文件：写入同目录临时文件、`sync_all` 后再 `rename` 覆盖目标，失败只清理临时文件。
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let tmp = path.with_file_name(format!(".{name}.tmp.{}", new_uuid()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// 文档加载的精确结果，区分「不存在」「读库失败」「JSON 损坏且已备份」与「备份失败」。
+pub enum DocLoad {
+    Loaded(DocContent),
+    NotFound,
+    Corrupt { content: DocContent, corrupt: Corrupt },
+    ReadError(String),
+    CorruptBackupFailed(String),
+}
+
+const MAX_ERROR_QUEUE: usize = 32;
+
+fn push_bounded(q: &Mutex<VecDeque<String>>, msg: String) {
+    let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+    if g.back().is_some_and(|last| last == &msg) {
+        return;
+    }
+    if g.len() >= MAX_ERROR_QUEUE {
+        g.pop_front();
+    }
+    g.push_back(msg);
+}
+
 #[derive(Clone)]
 pub struct Store {
     /// 界面线程的只读连接
     conn: Arc<Mutex<Connection>>,
     writer: Arc<Writer>,
-    /// 最近一次写库失败的原因（界面层取走后提示一次）
-    error: Arc<Mutex<Option<String>>>,
+    /// 存储错误队列（界面层轮询后逐条提示）
+    error: Arc<Mutex<VecDeque<String>>>,
+    /// 非错误通知队列（如恢复完成提示）
+    notices: Arc<Mutex<VecDeque<String>>>,
+    /// 处于只读保护（读取失败或损坏）的文档 ID，禁止覆盖原库数据
+    blocked_docs: Arc<Mutex<HashSet<String>>>,
     pub data_dir: PathBuf,
 }
 
@@ -263,13 +335,16 @@ fn open_read_conn(path: &Path) -> Result<Connection> {
 }
 
 impl Writer {
-    fn run(&self, mut conn: Connection, error: Arc<Mutex<Option<String>>>) {
+    fn run(&self, mut conn: Connection, error: Arc<Mutex<VecDeque<String>>>) {
         let _guard = DeadOnDrop(self);
         loop {
             let job = {
                 let mut q = self.q.lock().unwrap_or_else(|e| e.into_inner());
-                while q.jobs.is_empty() {
+                while q.jobs.is_empty() && !q.shutdown {
                     q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+                if q.jobs.is_empty() && q.shutdown {
+                    break;
                 }
                 q.busy = true;
                 q.jobs.pop_front().map(|(_, j)| j)
@@ -284,7 +359,8 @@ impl Writer {
                 };
                 if let Some(msg) = msg {
                     eprintln!("{msg}");
-                    *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+                    self.write_errors.fetch_add(1, Ordering::Relaxed);
+                    push_bounded(&error, msg);
                 }
             }
             self.q.lock().unwrap_or_else(|e| e.into_inner()).busy = false;
@@ -316,12 +392,14 @@ impl Store {
 
     fn start(wconn: Connection, conn: Connection, data_dir: PathBuf) -> Result<Self> {
         let writer = Arc::new(Writer::new());
-        let error = Arc::new(Mutex::new(None));
+        let error = Arc::new(Mutex::new(VecDeque::new()));
+        let notices = Arc::new(Mutex::new(VecDeque::new()));
+        let blocked_docs = Arc::new(Mutex::new(HashSet::new()));
         {
             let (w, e) = (writer.clone(), error.clone());
             std::thread::Builder::new().name("stonebrook-writer".into()).spawn(move || w.run(wconn, e))?;
         }
-        Ok(Store { conn: Arc::new(Mutex::new(conn)), writer, error, data_dir })
+        Ok(Store { conn: Arc::new(Mutex::new(conn)), writer, error, notices, blocked_docs, data_dir })
     }
 
     /// 生成整库一致快照（备份导出用）。用独立连接执行，不占用界面线程的读连接。
@@ -351,6 +429,9 @@ impl Store {
     /// 提交一个写任务（后台按顺序执行）。
     /// 带 `key` 的任务若队列里已有同 key 的未执行任务，撤掉旧的、新的追加到队尾（只写最新的，且不越过之前提交的任务）。
     pub fn write(&self, key: Option<String>, job: impl FnOnce(&mut Connection) -> rusqlite::Result<()> + Send + 'static) {
+        if self.writer.shutting_down.load(Ordering::SeqCst) {
+            return;
+        }
         if self.writer.dead.load(Ordering::SeqCst) {
             self.report_error("保存失败：写入线程已停止，请重启应用（未保存的修改仍在内存中）");
             return;
@@ -383,8 +464,10 @@ impl Store {
         while !q.jobs.is_empty() || q.busy {
             if self.writer.dead.load(Ordering::SeqCst) {
                 drop(q);
-                self.report_error("保存失败：写入线程已停止，请重启应用");
-                return false;
+                if !self.writer.shutting_down.load(Ordering::SeqCst) {
+                    self.report_error("保存失败：写入线程已停止，请重启应用");
+                }
+                return self.writer.shutting_down.load(Ordering::SeqCst);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -397,16 +480,62 @@ impl Store {
         true
     }
 
-    /// 取走最近一次存储错误（写入失败、读取失败、对象损坏等，界面层轮询后提示一次）。
+    /// 写线程是否已停止或正在关闭。
+    pub fn is_writer_dead(&self) -> bool {
+        self.writer.dead.load(Ordering::SeqCst)
+    }
+
+    pub fn write_error_count(&self) -> u64 {
+        self.writer.write_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn is_doc_blocked(&self, id: &str) -> bool {
+        self.blocked_docs.lock().unwrap_or_else(|e| e.into_inner()).contains(id)
+    }
+
+    /// 有序关闭写线程并在退出前把 WAL 合并进主库文件。
+    pub fn shutdown(&self) {
+        if self.writer.dead.load(Ordering::SeqCst) || self.writer.shutting_down.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // 使用内部直入队确保 wal_checkpoint 在关闭标记置位前发出
+        let (tx_done, rx_done) = std::sync::mpsc::sync_channel::<()>(1);
+        {
+            let mut q = self.writer.q.lock().unwrap_or_else(|e| e.into_inner());
+            q.jobs.push_back((
+                None,
+                Box::new(move |c| {
+                    let r = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                    let _ = tx_done.send(());
+                    r
+                }),
+            ));
+            q.shutdown = true;
+        }
+        self.writer.cv.notify_all();
+        let _ = rx_done.recv_timeout(FLUSH_TIMEOUT);
+    }
+
+    /// 取走一条存储错误（写入失败、读取失败、对象损坏等，界面层轮询后提示一次）。
     pub fn take_error(&self) -> Option<String> {
-        self.error.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.error.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
     }
 
     /// 记录一个需要让用户看到的存储错误。
     pub fn report_error(&self, msg: impl Into<String>) {
         let msg = msg.into();
         eprintln!("{msg}");
-        *self.error.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg);
+        push_bounded(&self.error, msg);
+    }
+
+    /// 取走一条非错误通知（如恢复成功提示）。
+    pub fn take_notice(&self) -> Option<String> {
+        self.notices.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+    }
+
+    /// 记录一条提示性消息（不计入错误）。
+    pub fn report_notice(&self, msg: impl Into<String>) {
+        push_bounded(&self.notices, msg.into());
     }
 
     /// 查询多行。出错时返回空并进错误通道（否则「查询失败」和「没有数据」无法区分，用户会以为数据没了）。
@@ -526,9 +655,21 @@ impl Store {
     }
 
     pub fn list(&self) -> Vec<DocMeta> {
-        self.rows("SELECT id, parent, title, sort, updated, deleted FROM docs ORDER BY sort, created", [], |r| {
-            Ok(DocMeta { id: r.get(0)?, parent: r.get(1)?, title: r.get(2)?, sort: r.get(3)?, updated: r.get(4)?, deleted: r.get::<_, i64>(5)? != 0 })
+        self.try_list().unwrap_or_else(|e| {
+            self.report_error(format!("读取文档列表失败：{e}"));
+            vec![]
         })
+    }
+
+    pub fn try_list(&self) -> Result<Vec<DocMeta>> {
+        let rows = self.with_conn(|c| {
+            let mut st = c.prepare_cached("SELECT id, parent, title, sort, updated, deleted FROM docs ORDER BY sort, created")?;
+            let mapped = st.query_map([], |r| {
+                Ok(DocMeta { id: r.get(0)?, parent: r.get(1)?, title: r.get(2)?, sort: r.get(3)?, updated: r.get(4)?, deleted: r.get::<_, i64>(5)? != 0 })
+            })?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        Ok(rows)
     }
 
     /// 文档的创建 / 最后修改时间（毫秒时间戳）。文档不存在（如测试里的临时 id）时返回 `None`。
@@ -536,22 +677,89 @@ impl Store {
         self.row("SELECT created, updated FROM docs WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
+    /// 读取文档详情：严格区分不存在、读库错误、JSON 损坏且备份成功、备份失败。
+    pub fn load_detail(&self, id: &str) -> DocLoad {
+        self.flush();
+        let raw = match self.try_row("SELECT content FROM docs WHERE id = ?1", [id], |r| r.get::<_, String>(0)) {
+            Ok(Some(r)) => r,
+            Ok(None) => return DocLoad::NotFound,
+            Err(e) => {
+                self.blocked_docs.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+                let msg = format!("读取文档失败：{e}");
+                self.report_error(&msg);
+                return DocLoad::ReadError(msg);
+            }
+        };
+        match DocContent::try_from_json(&raw) {
+            Ok(c) => {
+                self.blocked_docs.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+                DocLoad::Loaded(c)
+            }
+            Err(e) => {
+                self.blocked_docs.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+                let dir = self.data_dir.join("recovery");
+                let safe_id = sanitize_filename_part(id);
+                let backup = dir.join(format!("{safe_id}-{}-{}.json", now_ms(), new_uuid()));
+                if let Err(io) = write_atomic(&backup, raw.as_bytes()) {
+                    let msg = format!("备份损坏文档失败：{io}");
+                    self.report_error(&msg);
+                    return DocLoad::CorruptBackupFailed(msg);
+                }
+                let msg = format!("文档 {id} 解析失败（{e}），原文已备份到 {}", backup.display());
+                eprintln!("{msg}");
+                DocLoad::Corrupt { content: DocContent::corrupt_notice(&backup.to_string_lossy()), corrupt: Corrupt { backup } }
+            }
+        }
+    }
+
     /// 读取文档。JSON 损坏时把原文备份到 `recovery/` 目录，返回一篇说明情况的文档和 `Corrupt`。
     pub fn load(&self, id: &str) -> Option<(DocContent, Option<Corrupt>)> {
-        let raw: String = self.row("SELECT content FROM docs WHERE id = ?1", [id], |r| r.get(0))?;
-        match DocContent::try_from_json(&raw) {
-            Ok(c) => Some((c, None)),
-            Err(e) => {
-                let dir = self.data_dir.join("recovery");
-                let backup = dir.join(format!("{id}-{}.json", now_ms()));
-                let saved = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&backup, &raw));
-                if let Err(io) = saved {
-                    eprintln!("备份损坏文档失败：{io}");
-                    return None; // 备份不了就不打开，避免后续保存覆盖原数据
+        match self.load_detail(id) {
+            DocLoad::Loaded(c) => Some((c, None)),
+            DocLoad::Corrupt { content, corrupt } => Some((content, Some(corrupt))),
+            DocLoad::NotFound | DocLoad::ReadError(_) | DocLoad::CorruptBackupFailed(_) => None,
+        }
+    }
+
+    /// 批量创建文档（单事务写入，返回按输入顺序对应的 ID 列表或写入错误）。
+    pub fn create_batch(&self, parent: Option<&str>, items: Vec<DocContent>) -> Result<Vec<String>> {
+        if items.is_empty() {
+            return Ok(vec![]);
+        }
+        let pid = parent.map(str::to_string);
+        let mut prepared = Vec::with_capacity(items.len());
+        let mut ids = Vec::with_capacity(items.len());
+        for content in items {
+            let id = new_uuid();
+            let json = content.try_to_json()?;
+            prepared.push((id.clone(), content.title(), content.plain_text(), json));
+            ids.push(id);
+        }
+        let now = now_ms();
+        let (tx_res, rx_res) = std::sync::mpsc::sync_channel::<rusqlite::Result<()>>(1);
+        self.write(None, move |c| {
+            let res = (|| -> rusqlite::Result<()> {
+                let tx = c.transaction()?;
+                let (mut sort, mut fts): (f64, i64) =
+                    tx.query_row("SELECT COALESCE(MAX(sort), 0), COALESCE(MAX(fts), 0) FROM docs", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                for (doc, title, plain, json) in prepared {
+                    sort += 1.0;
+                    fts += 1;
+                    tx.execute(
+                        "INSERT INTO docs (id, parent, title, sort, created, updated, content, plain, fts) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8)",
+                        params![doc, pid, title, sort, now, json, plain, fts],
+                    )?;
+                    tx.execute("INSERT INTO docs_fts (rowid, title, plain) VALUES (?1, ?2, ?3)", params![fts, title, plain])?;
                 }
-                eprintln!("文档 {id} 解析失败（{e}），原文已备份到 {}", backup.display());
-                Some((DocContent::corrupt_notice(&backup.to_string_lossy()), Some(Corrupt { backup })))
-            }
+                tx.commit()
+            })();
+            let _ = tx_res.send(res.as_ref().map(|_| ()).map_err(|e| encode_error("批量导入", e)));
+            res
+        });
+        match rx_res.recv() {
+            Ok(Ok(())) => Ok(ids),
+            Ok(Err(e)) => Err(e.into()),
+            Err(_) => anyhow::bail!("写入线程已停止，无法批量导入"),
         }
     }
 
@@ -576,33 +784,61 @@ impl Store {
         id
     }
 
+    /// 保存文档：放进写队列，同一文档未写的旧快照会被替换。提交成功后更新 `committed`，失败则置 `failed`。
+    pub fn save_with_ack(&self, id: &str, content: &DocContent, rev: u64, committed: Arc<AtomicU64>, failed: Arc<AtomicBool>) {
+        if self.is_doc_blocked(id) {
+            failed.store(true, Ordering::Release);
+            self.report_error("文档处于只读保护状态，已阻止覆盖原数据");
+            return;
+        }
+        if self.writer.dead.load(Ordering::SeqCst) {
+            failed.store(true, Ordering::Release);
+            self.report_error("保存失败：写入线程已停止，请重启应用（未保存的修改仍在内存中）");
+            return;
+        }
+        let (doc, content) = (id.to_string(), content.clone());
+        let failed_flag = failed.clone();
+        self.write(Some(format!("doc:{id}")), move |c| {
+            let res: rusqlite::Result<()> = (|| {
+                let json = content.try_to_json().map_err(|e| encode_error("文档", e))?;
+                let (title, plain) = (content.title(), content.plain_text());
+                let tx = c.transaction()?;
+                let n =
+                    tx.execute("UPDATE docs SET title = ?2, content = ?3, plain = ?4, updated = ?5 WHERE id = ?1", params![doc, title, json, plain, now_ms()])?;
+                if n == 0 {
+                    return tx.commit(); // 文档已被永久删除
+                }
+                let fts: Option<i64> = tx.query_row("SELECT fts FROM docs WHERE id = ?1", [&doc], |r| r.get(0)).optional()?.flatten();
+                let fts = match fts {
+                    Some(n) => {
+                        tx.execute("DELETE FROM docs_fts WHERE rowid = ?1", [n])?;
+                        n
+                    }
+                    None => {
+                        let n: i64 = tx.query_row("SELECT COALESCE(MAX(fts), 0) + 1 FROM docs", [], |r| r.get(0))?;
+                        tx.execute("UPDATE docs SET fts = ?2 WHERE id = ?1", params![doc, n])?;
+                        n
+                    }
+                };
+                tx.execute("INSERT INTO docs_fts (rowid, title, plain) VALUES (?1, ?2, ?3)", params![fts, title, plain])?;
+                tx.commit()
+            })();
+            match &res {
+                Ok(()) => {
+                    committed.fetch_max(rev, Ordering::Release);
+                    failed_flag.store(false, Ordering::Release);
+                }
+                Err(_) => {
+                    failed_flag.store(true, Ordering::Release);
+                }
+            }
+            res
+        });
+    }
+
     /// 保存文档：放进写队列，同一文档未写的旧快照会被替换。序列化在写线程里做；序列化失败时不写入（不会用空内容覆盖）。
     pub fn save(&self, id: &str, content: &DocContent) {
-        let (doc, content) = (id.to_string(), content.clone());
-        self.write(Some(format!("doc:{id}")), move |c| {
-            let json = content.try_to_json().map_err(|e| encode_error("文档", e))?;
-            let (title, plain) = (content.title(), content.plain_text());
-            let tx = c.transaction()?;
-            let n =
-                tx.execute("UPDATE docs SET title = ?2, content = ?3, plain = ?4, updated = ?5 WHERE id = ?1", params![doc, title, json, plain, now_ms()])?;
-            if n == 0 {
-                return tx.commit(); // 文档已被永久删除
-            }
-            let fts: Option<i64> = tx.query_row("SELECT fts FROM docs WHERE id = ?1", [&doc], |r| r.get(0)).optional()?.flatten();
-            let fts = match fts {
-                Some(n) => {
-                    tx.execute("DELETE FROM docs_fts WHERE rowid = ?1", [n])?;
-                    n
-                }
-                None => {
-                    let n: i64 = tx.query_row("SELECT COALESCE(MAX(fts), 0) + 1 FROM docs", [], |r| r.get(0))?;
-                    tx.execute("UPDATE docs SET fts = ?2 WHERE id = ?1", params![doc, n])?;
-                    n
-                }
-            };
-            tx.execute("INSERT INTO docs_fts (rowid, title, plain) VALUES (?1, ?2, ?3)", params![fts, title, plain])?;
-            tx.commit()
-        });
+        self.save_with_ack(id, content, 1, Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
     }
 
     /// 移动文档到新的父文档（`None` 为根目录），并按 `sibling_order` 重排该层级兄弟文档的 `sort`。
@@ -649,14 +885,21 @@ impl Store {
 
     pub fn set_deleted(&self, id: &str, deleted: bool) {
         let id = id.to_string();
-        // 连同子文档一起移入 / 移出回收站
+        // 连同子文档一起移入 / 移出回收站，并同步清理 / 重建 docs_fts 索引
         self.write_sync(move |c| {
-            c.execute(
-                "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM docs d JOIN sub ON d.parent = sub.id)
-                 UPDATE docs SET deleted = ?2 WHERE id IN sub",
-                params![id, deleted as i64],
-            )
-            .map(|_| ())
+            const SUB: &str = "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL SELECT d.id FROM docs d JOIN sub ON d.parent = sub.id)";
+            let tx = c.transaction()?;
+            tx.execute(&format!("{SUB} UPDATE docs SET deleted = ?2 WHERE id IN sub"), params![id, deleted as i64])?;
+            if deleted {
+                tx.execute(&format!("{SUB} DELETE FROM docs_fts WHERE rowid IN (SELECT fts FROM docs WHERE id IN sub AND fts IS NOT NULL)"), [&id])?;
+            } else {
+                tx.execute(&format!("{SUB} DELETE FROM docs_fts WHERE rowid IN (SELECT fts FROM docs WHERE id IN sub AND fts IS NOT NULL)"), [&id])?;
+                tx.execute(
+                    &format!("{SUB} INSERT INTO docs_fts (rowid, title, plain) SELECT fts, title, plain FROM docs WHERE id IN sub AND fts IS NOT NULL"),
+                    [&id],
+                )?;
+            }
+            tx.commit()
         });
     }
 
@@ -676,77 +919,99 @@ impl Store {
 
     /// 全文搜索：标题 / 正文子串匹配，返回 (id, title, 片段)。
     /// 3 个字及以上走 FTS5 trigram 索引；更短的查询（如两个汉字）回退到逐篇扫描。
+    #[cfg(test)]
     pub fn search(&self, q: &str, limit: usize) -> Vec<(String, String, String)> {
         let q = q.trim();
         if q.is_empty() {
             return vec![];
         }
-        let map = |r: &Row<'_>| {
-            let plain: String = r.get(2)?;
-            Ok((r.get(0)?, r.get(1)?, snippet(&plain, q)))
-        };
-        if q.chars().count() >= 3 {
-            // 整体作为一个短语，转义双引号
-            let phrase = format!("\"{}\"", q.replace('"', "\"\""));
-            return self.rows(
-                "SELECT d.id, d.title, d.plain FROM docs_fts f JOIN docs d ON d.fts = f.rowid
-                 WHERE docs_fts MATCH ?1 AND d.deleted = 0
-                 ORDER BY (instr(lower(d.title), lower(?2)) > 0) DESC, d.updated DESC LIMIT ?3",
-                params![phrase, q, limit as i64],
-                map,
-            );
+        let rows = self.with_conn(|c| query_search_rows(c, q, limit)).unwrap_or_else(|e| {
+            self.report_error(format!("搜索失败：{e}"));
+            vec![]
+        });
+        rows.into_iter().map(|(id, title, plain)| (id, title, snippet(&plain, q))).collect()
+    }
+
+    /// 独立只读连接后台搜索（不占用界面线程的 `self.conn` 互斥锁，且摘要裁剪在锁外执行）。
+    pub fn search_with_reader(&self, q: &str, limit: usize) -> Vec<(String, String, String)> {
+        let q = q.trim();
+        if q.is_empty() {
+            return vec![];
         }
-        self.rows(
-            "SELECT id, title, plain, instr(lower(title), lower(?1)) AS t, instr(lower(plain), lower(?1)) AS p
-             FROM docs WHERE deleted = 0 AND (t > 0 OR p > 0)
-             ORDER BY (t > 0) DESC, updated DESC LIMIT ?2",
-            params![q, limit as i64],
-            map,
-        )
+        let Ok(mut c) = self.open_reader() else { return vec![] };
+        let Ok(rows) = query_search_rows(&mut c, q, limit) else { return vec![] };
+        drop(c);
+        rows.into_iter().map(|(id, title, plain)| (id, title, snippet(&plain, q))).collect()
     }
 
     /// 可能引用嵌入对象的全部 JSON：文档（含回收站）、用户模板、同步块（资源回收时扫描引用用）。
     /// 用独立连接读（后台回收时不占界面线程的读连接）；任何一行读失败都返回错误——
     /// 引用集合不完整时回收会误删仍在使用的对象，宁可这次不回收。
     pub fn reference_texts(&self) -> Result<Vec<String>> {
-        self.flush();
+        if !self.flush() {
+            anyhow::bail!("等待写队列落盘超时，跳过对象回收");
+        }
         let c = self.open_reader()?;
+        c.execute_batch("BEGIN DEFERRED;")?;
         let mut st = c.prepare("SELECT content FROM docs UNION ALL SELECT content FROM templates UNION ALL SELECT blocks FROM sync_blocks")?;
         let v = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        c.execute_batch("COMMIT;")?;
         Ok(v)
     }
 
-    /// 资源回收用：数据库里所有可能引用 `assets/` 文件的文本（含二进制对象里的 JSON 片段）。
-    /// 任何一处读失败都返回错误（引用不完整时回收会误删）。
-    pub fn asset_reference_texts(&self) -> Result<Vec<String>> {
-        self.flush();
+    /// 流式扫描所有可能引用 `assets/` 的数据库文本（在单个 `BEGIN DEFERRED` 只读事务快照内逐行访问，峰值内存 O(单行)）。
+    pub fn visit_asset_references(&self, mut on_chunk: impl FnMut(&str)) -> Result<()> {
+        if !self.flush() {
+            anyhow::bail!("等待写队列落盘超时，跳过资源回收");
+        }
         let c = self.open_reader()?;
-        let mut out = vec![];
+        c.execute_batch("BEGIN DEFERRED;")?;
         for sql in [
             "SELECT content FROM docs",
             "SELECT content FROM templates",
             "SELECT blocks FROM sync_blocks",
-            "SELECT data FROM objects",
             "SELECT data FROM base_tables",
             "SELECT data FROM base_fields",
             "SELECT data FROM base_records",
             "SELECT data FROM base_views",
+            "SELECT COALESCE(before, '') || ' ' || COALESCE(after, '') FROM base_history",
+            "SELECT body FROM comments",
             "SELECT COALESCE(image, '') || ' ' || COALESCE(favicon, '') FROM link_cards",
             "SELECT v FROM kv",
         ] {
             let mut st = c.prepare(sql)?;
-            // 电子表格对象是二进制（扩展 JSON 在末尾），按字节读再有损转文本
             let rows = st.query_map([], |r| {
                 Ok(match r.get_ref(0)? {
-                    rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => String::from_utf8_lossy(b).into_owned(),
-                    _ => String::new(),
+                    rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => Some(b.to_vec()),
+                    _ => None,
                 })
             })?;
             for r in rows {
-                out.push(r?);
+                if let Some(b) = r? {
+                    on_chunk(&String::from_utf8_lossy(&b));
+                }
             }
         }
-        Ok(out)
+        {
+            let mut st = c.prepare("SELECT kind, data FROM objects")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+            for r in rows {
+                let (kind, bytes) = r?;
+                if kind == "sheet" {
+                    // 电子表格若带扩展数据，尾部才含 JSON；无魔法头则仅是纯二进制工作簿
+                    if bytes.len() >= 12 && &bytes[..8] == crate::objects::EXT_MAGIC {
+                        let n = u32::from_le_bytes(bytes[8..12].try_into().unwrap_or([0; 4])) as usize;
+                        if let Some(tail) = bytes.get(12 + n..) {
+                            on_chunk(&String::from_utf8_lossy(tail));
+                        }
+                    }
+                } else {
+                    on_chunk(&String::from_utf8_lossy(&bytes));
+                }
+            }
+        }
+        c.execute_batch("COMMIT;")?;
+        Ok(())
     }
 
     // ───────────── 嵌入对象 ─────────────
@@ -776,6 +1041,14 @@ impl Store {
     /// 对象的 (id, kind, 更新时间)。
     pub fn object_ids(&self) -> Vec<(String, String, i64)> {
         self.rows("SELECT id, kind, updated FROM objects", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    }
+
+    /// 独立只读连接查询全部对象摘要（后台 GC 使用，不争用界面读连接）。
+    pub fn object_ids_reader(&self) -> Result<Vec<(String, String, i64)>> {
+        let c = self.open_reader()?;
+        let mut st = c.prepare("SELECT id, kind, updated FROM objects")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
     /// 对象的原始字节（不经过缓存，元数据浏览用）。
@@ -971,15 +1244,49 @@ pub fn collect_ids(texts: &[String]) -> HashSet<String> {
     out
 }
 
-/// 取匹配位置附近的一段文字作为搜索结果摘要（按字符逐个比较，避免大小写转换改变字节长度后错位）。
+fn query_search_rows(c: &mut Connection, q: &str, limit: usize) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let map = |r: &Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?));
+    if q.chars().count() >= 3 {
+        let phrase = format!("\"{}\"", q.replace('"', "\"\""));
+        let mut st = c.prepare_cached(
+            "SELECT d.id, d.title, d.plain FROM docs_fts f JOIN docs d ON d.fts = f.rowid
+             WHERE docs_fts MATCH ?1 AND d.deleted = 0
+             ORDER BY (instr(lower(d.title), lower(?2)) > 0) DESC, d.updated DESC LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![phrase, q, limit as i64], map)?;
+        return rows.collect();
+    }
+    let mut st = c.prepare_cached(
+        "SELECT id, title, plain, instr(lower(title), lower(?1)) AS t, instr(lower(plain), lower(?1)) AS p
+         FROM docs WHERE deleted = 0 AND (t > 0 OR p > 0)
+         ORDER BY (t > 0) DESC, updated DESC LIMIT ?2",
+    )?;
+    let rows = st.query_map(params![q, limit as i64], map)?;
+    rows.collect()
+}
+
+/// 取匹配位置附近的一段文字作为搜索结果摘要（流式扫描，避免对百万字正文整篇分配 `Vec<char>`，且一致处理 `to_lowercase` 展开）。
 fn snippet(plain: &str, q: &str) -> String {
-    let hay: Vec<char> = plain.chars().collect();
     let needle: Vec<char> = q.chars().flat_map(char::to_lowercase).collect();
-    let lower: Vec<char> = hay.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
-    let pos = (!needle.is_empty() && needle.len() <= lower.len()).then(|| lower.windows(needle.len()).position(|w| w == needle.as_slice())).flatten();
-    let start = pos.map_or(0, |p| p.saturating_sub(20));
-    let take = if pos.is_some() { 70 } else { 60 };
-    hay[start..].iter().take(take).collect::<String>().replace('\n', " ")
+    let mut match_byte = None;
+    if !needle.is_empty() {
+        let mut win: VecDeque<(usize, char)> = VecDeque::with_capacity(needle.len() + 2);
+        'scan: for (byte_idx, ch) in plain.char_indices() {
+            for lc in ch.to_lowercase() {
+                if win.len() == needle.len() {
+                    win.pop_front();
+                }
+                win.push_back((byte_idx, lc));
+                if win.len() == needle.len() && win.iter().zip(&needle).all(|((_, a), b)| a == b) {
+                    match_byte = Some(win[0].0);
+                    break 'scan;
+                }
+            }
+        }
+    }
+    let start_byte = match_byte.map(|mb| plain[..mb].char_indices().rev().nth(19).map_or(0, |(idx, _)| idx)).unwrap_or(0);
+    let take = if match_byte.is_some() { 70 } else { 60 };
+    plain[start_byte..].chars().take(take).collect::<String>().replace('\n', " ")
 }
 
 #[cfg(test)]
@@ -1224,5 +1531,67 @@ mod tests {
             Some(v) => std::env::set_var("STONEBROOK_DATA_DIR", v),
             None => std::env::remove_var("STONEBROOK_DATA_DIR"),
         }
+    }
+
+    #[test]
+    fn corrupt_doc_is_blocked_from_save_and_errors_do_not_overwrite() {
+        let (s, dir) = temp_store("corrupt-doc");
+        let id = new_uuid();
+        let bad_json = "{broken-json";
+        s.write_sync({
+            let id = id.clone();
+            move |c| {
+                c.execute(
+                    "INSERT INTO docs (id, parent, title, sort, created, updated, content, plain) VALUES (?1, NULL, '坏文档', 1, 0, 0, ?2, '')",
+                    params![id, bad_json],
+                )
+                .map(|_| ())
+            }
+        });
+        match s.load_detail(&id) {
+            DocLoad::Corrupt { corrupt, .. } => assert!(corrupt.backup.exists()),
+            _ => panic!("期望返回 Corrupt"),
+        }
+        assert!(s.is_doc_blocked(&id));
+        let committed = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        s.save_with_ack(&id, &DocContent::new_empty("覆写尝试"), 1, committed.clone(), failed.clone());
+        s.flush();
+        assert!(failed.load(Ordering::Acquire));
+        assert_eq!(committed.load(Ordering::Acquire), 0);
+        let raw: String = s.with_conn(|c| c.query_row("SELECT content FROM docs WHERE id = ?1", [&id], |r| r.get(0)).unwrap());
+        assert_eq!(raw, bad_json, "损坏文档原文不得被覆盖");
+
+        s.report_error("错误 1");
+        s.report_error("错误 2");
+        assert_eq!(s.take_error().as_deref(), Some("文档处于只读保护状态，已阻止覆盖原数据"));
+        assert_eq!(s.take_error().as_deref(), Some("错误 1"));
+        assert_eq!(s.take_error().as_deref(), Some("错误 2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_and_restore_updates_fts_and_batch_creates_docs() {
+        let (s, dir) = temp_store("batch-fts");
+        let ids = s.create_batch(None, vec![DocContent::new_empty("第一篇批次文档"), DocContent::new_empty("第二篇批次文档")]).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(s.search_with_reader("批次文", 10).len(), 2);
+        s.set_deleted(&ids[0], true);
+        let fts_hits: i64 = s.with_conn(|c| c.query_row("SELECT COUNT(*) FROM docs_fts WHERE docs_fts MATCH '\"第一篇\"'", [], |r| r.get(0)).unwrap());
+        assert_eq!(fts_hits, 0, "放入回收站后应移除 FTS 条目");
+        s.set_deleted(&ids[0], false);
+        assert_eq!(s.search_with_reader("第一篇", 10).len(), 1, "从回收站还原后应恢复 FTS 条目");
+        let mut chunks = String::new();
+        s.visit_asset_references(|c| {
+            chunks.push_str(c);
+            chunks.push(' ');
+        })
+        .unwrap();
+        assert!(chunks.contains("第一篇批次文档"));
+        s.shutdown();
+        // 关闭后二次 flush 静默成功且不产生误报错误
+        assert!(s.flush());
+        assert!(s.take_error().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

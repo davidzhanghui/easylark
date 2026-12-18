@@ -138,6 +138,24 @@ impl SketchDoc {
     pub fn texts(&self) -> Vec<String> {
         self.live().filter_map(|e| e.text.clone()).filter(|t| !t.trim().is_empty()).map(|t| t.replace('\n', " ")).collect()
     }
+
+    /// 估算内存占用（用于撤销历史字节预算上限）。
+    pub fn approx_bytes(&self) -> usize {
+        let mut total = std::mem::size_of::<Self>() + self.elements.capacity() * std::mem::size_of::<Element>();
+        for e in &self.elements {
+            total += e.id.capacity() + e.kind.capacity() + e.text.as_ref().map_or(0, |t| t.capacity());
+            total += e.points.as_ref().map_or(0, |p| p.capacity() * std::mem::size_of::<[f64; 2]>());
+            total += e.extra.len() * 64;
+        }
+        for f in self.files.values() {
+            total += std::mem::size_of::<FileData>()
+                + f.id.capacity()
+                + f.mime_type.capacity()
+                + f.data_url.capacity()
+                + f.local_path.as_ref().map_or(0, |p| p.capacity());
+        }
+        total
+    }
 }
 
 /// `files` 里的一张图。`dataURL` 导入后落盘并清空，`localPath` 是本地文件（导出时再内联回 dataURL）。

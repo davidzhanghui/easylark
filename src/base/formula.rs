@@ -73,13 +73,44 @@ impl FVal {
         }
     }
 
-    /// 展开成一维列表（SUM 等函数用）。
+    /// 展开成一维列表（SUM 等函数用，带深度上限防止深层列表嵌套栈溢出）。
     fn flat(&self, out: &mut Vec<FVal>) {
+        self.flat_depth(out, 0);
+    }
+
+    fn flat_depth(&self, out: &mut Vec<FVal>, depth: usize) {
+        if depth >= MAX_DEPTH {
+            return;
+        }
         match self {
-            FVal::List(l) => l.iter().for_each(|x| x.flat(out)),
+            FVal::List(l) => l.iter().for_each(|x| x.flat_depth(out, depth + 1)),
             v => out.push(v.clone()),
         }
     }
+}
+
+const MAX_DEPTH: usize = 64;
+const MAX_REPT_BYTES: usize = 64 * 1024;
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_ITER_ITEMS: usize = 200_000;
+
+thread_local! {
+    static REGEX_CACHE: std::cell::RefCell<std::collections::HashMap<String, Option<regex::Regex>>> = Default::default();
+}
+
+fn cached_regex(pat: &str) -> Option<regex::Regex> {
+    REGEX_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        if let Some(hit) = c.get(pat) {
+            return hit.clone();
+        }
+        if c.len() >= 128 {
+            c.clear();
+        }
+        let compiled = regex::RegexBuilder::new(pat).size_limit(1 << 20).build().ok();
+        c.insert(pat.to_string(), compiled.clone());
+        compiled
+    })
 }
 
 /// 数字显示：整数不带小数，其余最多保留 10 位有效小数并去掉尾随 0。
@@ -143,11 +174,12 @@ fn ymd(ms: i64) -> Option<chrono::DateTime<Local>> {
 }
 
 fn from_ymd(y: i32, m: i32, d: i32) -> Option<i64> {
-    // 月份溢出自动进位（与 Excel DATE 一致）
-    let total = y * 12 + (m - 1);
+    // 月份溢出自动进位（与 Excel DATE 一致，使用溢出安全算术）
+    let total = y.checked_mul(12)?.checked_add(m.checked_sub(1)?)?;
     let (y, m) = (total.div_euclid(12), total.rem_euclid(12) + 1);
     let first = NaiveDate::from_ymd_opt(y, m as u32, 1)?;
-    let date = first + chrono::Duration::days((d - 1) as i64);
+    let offset = (d as i64).checked_sub(1)?;
+    let date = first.checked_add_signed(chrono::Duration::try_days(offset)?)?;
     Local.from_local_datetime(&date.and_hms_opt(0, 0, 0)?).single().map(|d| d.timestamp_millis())
 }
 
@@ -277,6 +309,7 @@ pub enum Expr {
 struct Parser {
     toks: Vec<Tok>,
     i: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -299,7 +332,13 @@ impl Parser {
         None
     }
     fn expr(&mut self) -> Result<Expr, String> {
-        self.logic()
+        if self.depth >= MAX_DEPTH {
+            return Err("公式嵌套层数过多".into());
+        }
+        self.depth += 1;
+        let res = self.logic();
+        self.depth -= 1;
+        res
     }
     fn logic(&mut self) -> Result<Expr, String> {
         let mut l = self.cmp()?;
@@ -344,11 +383,20 @@ impl Parser {
         Ok(l)
     }
     fn unary(&mut self) -> Result<Expr, String> {
+        if self.depth >= MAX_DEPTH {
+            return Err("公式嵌套层数过多".into());
+        }
         if self.op_in(&["-"]).is_some() {
-            return Ok(Expr::Neg(Box::new(self.unary()?)));
+            self.depth += 1;
+            let res = self.unary().map(|e| Expr::Neg(Box::new(e)));
+            self.depth -= 1;
+            return res;
         }
         if self.op_in(&["+"]).is_some() {
-            return self.unary();
+            self.depth += 1;
+            let res = self.unary();
+            self.depth -= 1;
+            return res;
         }
         self.postfix()
     }
@@ -441,7 +489,7 @@ pub fn parse(src: &str) -> Result<Expr, String> {
     if src.trim().is_empty() {
         return Err("公式为空".into());
     }
-    let mut p = Parser { toks: lex(src)?, i: 0 };
+    let mut p = Parser { toks: lex(src)?, i: 0, depth: 0 };
     let e = p.expr()?;
     if p.i < p.toks.len() {
         return Err("公式末尾有多余内容".into());
@@ -491,18 +539,25 @@ pub fn rename_ref(src: &str, old: &str, new: &str) -> String {
 
 /// 公式里引用到的字段名。
 pub fn refs(e: &Expr, out: &mut Vec<String>) {
+    refs_depth(e, out, 0);
+}
+
+fn refs_depth(e: &Expr, out: &mut Vec<String>, depth: usize) {
+    if depth >= MAX_DEPTH {
+        return;
+    }
     match e {
         Expr::Field(f) => {
             if !out.contains(f) {
                 out.push(f.clone())
             }
         }
-        Expr::Call(_, a) => a.iter().for_each(|x| refs(x, out)),
+        Expr::Call(_, a) => a.iter().for_each(|x| refs_depth(x, out, depth + 1)),
         Expr::Bin(_, a, b) => {
-            refs(a, out);
-            refs(b, out);
+            refs_depth(a, out, depth + 1);
+            refs_depth(b, out, depth + 1);
         }
-        Expr::Neg(a) | Expr::Proj(a, _) => refs(a, out),
+        Expr::Neg(a) | Expr::Proj(a, _) => refs_depth(a, out, depth + 1),
         Expr::Lit(_) | Expr::Current => {}
     }
 }
@@ -614,10 +669,11 @@ impl Env for FnEnv<'_> {
     }
 }
 
-/// 求值上下文：外部环境 + CurrentValue 栈。
+/// 求值上下文：外部环境 + CurrentValue 栈 + 递归深度。
 pub struct Ctx<'a> {
     env: &'a mut dyn Env,
     cur: Vec<FVal>,
+    depth: usize,
 }
 
 impl Ctx<'_> {
@@ -632,18 +688,21 @@ pub fn eval(e: &Expr, field: &mut dyn FnMut(&str) -> FVal) -> FVal {
 }
 
 pub fn eval_env(e: &Expr, env: &mut dyn Env) -> FVal {
-    let mut ctx = Ctx { env, cur: vec![] };
+    let mut ctx = Ctx { env, cur: vec![], depth: 0 };
     ev(e, &mut ctx)
 }
 
 /// 记录（集）投影到字段：单条记录得到字段值，列表逐个展开。
-fn project(v: FVal, name: &str, f: &mut Ctx) -> FVal {
+fn project(v: FVal, name: &str, f: &mut Ctx, depth: usize) -> FVal {
+    if depth >= MAX_DEPTH {
+        return FVal::Err("字段投影嵌套过深".into());
+    }
     match v {
         FVal::Rec(t, r) => f.env.rec_field(&t, &r, name),
         FVal::List(l) => {
             let mut out = vec![];
             for x in l {
-                match project(x, name, f) {
+                match project(x, name, f, depth + 1) {
                     FVal::Err(e) => return FVal::Err(e),
                     FVal::List(inner) => out.extend(inner),
                     v if v.is_null() => {}
@@ -659,13 +718,17 @@ fn project(v: FVal, name: &str, f: &mut Ctx) -> FVal {
 }
 
 fn ev(e: &Expr, field: &mut Ctx) -> FVal {
-    match e {
+    if field.depth >= MAX_DEPTH {
+        return FVal::Err("公式求值嵌套过深".into());
+    }
+    field.depth += 1;
+    let res = match e {
         Expr::Lit(v) => v.clone(),
         Expr::Field(f) => field.field(f),
         Expr::Current => field.cur.last().cloned().unwrap_or(FVal::Err("CurrentValue 只能用在 FILTER / MAP 里".into())),
         Expr::Proj(a, name) => {
             let v = ev(a, field);
-            project(v, name, field)
+            project(v, name, field, 0)
         }
         Expr::Neg(a) => match ev(a, field) {
             FVal::Err(e) => FVal::Err(e),
@@ -674,15 +737,19 @@ fn ev(e: &Expr, field: &mut Ctx) -> FVal {
         Expr::Bin(op, a, b) => {
             let (x, y) = (ev(a, field), ev(b, field));
             if let FVal::Err(e) = &x {
+                field.depth -= 1;
                 return FVal::Err(e.clone());
             }
             if let FVal::Err(e) = &y {
+                field.depth -= 1;
                 return FVal::Err(e.clone());
             }
             bin(op, x, y)
         }
         Expr::Call(name, args) => call(name, args, field),
-    }
+    };
+    field.depth -= 1;
+    res
 }
 
 fn bin(op: &str, x: FVal, y: FVal) -> FVal {
@@ -725,7 +792,19 @@ fn bin(op: &str, x: FVal, y: FVal) -> FVal {
     }
 }
 
-/// 比较两个值：都能当数字时按数字，否则按文本。
+fn type_rank(v: &FVal) -> u8 {
+    match v {
+        FVal::Null => 0,
+        FVal::Bool(_) => 1,
+        FVal::Num(_) | FVal::Date(_) => 2,
+        FVal::Str(_) => 3,
+        FVal::List(_) => 4,
+        FVal::Rec(..) => 5,
+        FVal::Err(_) => 6,
+    }
+}
+
+/// 公式二元比较（保持与业务公式 `[日期] = "2026-10-28"` 语义兼容，同时确保 NaN 安全）。
 pub fn compare(x: &FVal, y: &FVal) -> std::cmp::Ordering {
     match (x, y) {
         (FVal::Date(a), FVal::Date(b)) => a.cmp(b),
@@ -736,9 +815,32 @@ pub fn compare(x: &FVal, y: &FVal) -> std::cmp::Ordering {
         (FVal::Null, _) if y.is_null() => std::cmp::Ordering::Equal,
         (_, FVal::Null) if x.is_null() => std::cmp::Ordering::Equal,
         _ => match (x.num(), y.num()) {
-            (Some(a), Some(b)) if !matches!(x, FVal::Str(_)) || !matches!(y, FVal::Str(_)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+            (Some(a), Some(b)) if !matches!(x, FVal::Str(_)) || !matches!(y, FVal::Str(_)) => a.total_cmp(&b),
             _ => x.text().cmp(&y.text()),
         },
+    }
+}
+
+/// 严格弱序比较：先区分空值与同类别排序，避免 `SORT` / `SORTBY` 对混合类型触发 panic。
+pub fn cmp_sort(x: &FVal, y: &FVal) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if x.is_null() && y.is_null() {
+        return Ordering::Equal;
+    }
+    if x.is_null() {
+        return Ordering::Less;
+    }
+    if y.is_null() {
+        return Ordering::Greater;
+    }
+    match (x, y) {
+        (FVal::Date(a), FVal::Date(b)) => a.cmp(b),
+        (FVal::Num(a), FVal::Num(b)) => a.total_cmp(b),
+        (FVal::Num(a), FVal::Date(b)) => a.total_cmp(&(*b as f64 / 86_400_000.)),
+        (FVal::Date(a), FVal::Num(b)) => (*a as f64 / 86_400_000.).total_cmp(b),
+        (FVal::Bool(a), FVal::Bool(b)) => a.cmp(b),
+        (FVal::Str(a), FVal::Str(b)) => a.cmp(b),
+        _ => type_rank(x).cmp(&type_rank(y)).then_with(|| x.text().cmp(&y.text())),
     }
 }
 
@@ -939,7 +1041,18 @@ fn call_text(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
         "UPPER" => Str(text1!(0).to_uppercase()),
         "LOWER" => Str(text1!(0).to_lowercase()),
         "TRIM" => Str(text1!(0).trim().to_string()),
-        "SUBSTITUTE" => Str(text1!(0).replace(&text1!(1), &text1!(2))),
+        "SUBSTITUTE" => {
+            let (s, from, to) = (text1!(0), text1!(1), text1!(2));
+            if from.is_empty() || s.len() > MAX_TEXT_BYTES {
+                return Str(s);
+            }
+            let out = s.replace(&from, &to);
+            if out.len() > MAX_TEXT_BYTES {
+                Err("SUBSTITUTE 结果超出长度上限".into())
+            } else {
+                Str(out)
+            }
+        }
         "REPLACE" => {
             let s: Vec<char> = text1!(0).chars().collect();
             let st = (num1!(1).max(1.) as usize - 1).min(s.len());
@@ -952,7 +1065,15 @@ fn call_text(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
             Num(hay.find(&needle).map(|b| hay[..b].chars().count() as f64 + 1.).unwrap_or(0.))
         }
         "CONTAINTEXT" => Bool(text1!(0).contains(&text1!(1))),
-        "REPT" => Str(text1!(0).repeat(num1!(1).clamp(0., 1000.) as usize)),
+        "REPT" => {
+            let s = text1!(0);
+            let n = num1!(1).clamp(0., 1000.) as usize;
+            if s.len().saturating_mul(n) > MAX_REPT_BYTES {
+                Err("REPT 结果超出长度上限".into())
+            } else {
+                Str(s.repeat(n))
+            }
+        }
         "VALUE" => {
             let s = text1!(0);
             FVal::Str(s.clone()).num().map(Num).unwrap_or(Err(format!("「{s}」不是数字")))
@@ -972,7 +1093,18 @@ fn call_text(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
                         .replace("hh", "%H")
                         .replace("mm", "%M")
                         .replace("ss", "%S");
-                    Str(ymd(d).map(|x| x.format(&pat).to_string()).unwrap_or_default())
+                    let items: Vec<_> = chrono::format::StrftimeItems::new(&pat).collect();
+                    if items.iter().any(|it| matches!(it, chrono::format::Item::Error)) {
+                        return Err("日期格式有误".into());
+                    }
+                    use std::fmt::Write;
+                    let mut out = String::new();
+                    if let Some(dt) = ymd(d) {
+                        if write!(out, "{}", dt.format_with_items(items.into_iter())).is_err() {
+                            return Err("日期格式有误".into());
+                        }
+                    }
+                    Str(out)
                 }
                 _ => match v.num() {
                     Some(n) if fmt.contains('0') => {
@@ -1038,12 +1170,14 @@ fn call_date(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
         }
         "EDATE" => {
             let d = date1!(0);
-            let m = num1!(1) as i32;
+            let m = num1!(1).clamp(-12_000., 12_000.) as i32;
             let Some(t) = ymd(d) else { return Err("日期无效".into()) };
+            let Some(month) = (t.month() as i32).checked_add(m) else { return Err("日期无效".into()) };
+            let Some(month_next) = month.checked_add(1) else { return Err("日期无效".into()) };
             // 目标月没有这一天时取当月最后一天（1 月 31 日加 1 个月是 2 月 28 日，与 Excel 一致）
-            let first = from_ymd(t.year(), t.month() as i32 + m, 1);
-            let last = from_ymd(t.year(), t.month() as i32 + m + 1, 0).and_then(ymd).map(|x| x.day() as i32).unwrap_or(28);
-            first.map(|d| Date(d + (t.day() as i32).min(last) as i64 * 86_400_000 - 86_400_000)).unwrap_or(Err("日期无效".into()))
+            let first = from_ymd(t.year(), month, 1);
+            let last = from_ymd(t.year(), month_next, 0).and_then(ymd).map(|x| x.day() as i32).unwrap_or(28);
+            first.and_then(|d| d.checked_add(((t.day() as i32).min(last) as i64 - 1) * 86_400_000)).map(Date).unwrap_or(Err("日期无效".into()))
         }
         "WORKDAY" => {
             let mut d = day_start(date1!(0));
@@ -1148,13 +1282,24 @@ fn call_list(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
         "ISERROR" => Bool(matches!(arg(args, 0, f), Err(_))),
         "REGEXMATCH" | "REGEXEXTRACT" | "REGEXREPLACE" => {
             let (text, pat) = (text1!(0), text1!(1));
-            let Ok(re) = regex::Regex::new(&pat) else { return Err(format!("正则表达式有误：{pat}")) };
+            let Some(re) = cached_regex(&pat) else { return Err(format!("正则表达式有误：{pat}")) };
             match name {
                 "REGEXMATCH" => Bool(re.is_match(&text)),
                 "REGEXEXTRACT" => {
                     re.captures(&text).map(|c| Str(c.get(1).or_else(|| c.get(0)).map(|m| m.as_str().to_string()).unwrap_or_default())).unwrap_or(Null)
                 }
-                _ => Str(re.replace_all(&text, text1!(2).as_str()).to_string()),
+                _ => {
+                    let rep = text1!(2);
+                    if text.len() > MAX_TEXT_BYTES || rep.len() > MAX_TEXT_BYTES {
+                        return Err("REGEXREPLACE 输入超出长度上限".into());
+                    }
+                    let out = re.replace_all(&text, rep.as_str());
+                    if out.len() > MAX_TEXT_BYTES {
+                        Err("REGEXREPLACE 结果超出长度上限".into())
+                    } else {
+                        Str(out.into_owned())
+                    }
+                }
             }
         }
         "LIST" => {
@@ -1181,6 +1326,9 @@ fn call_list(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
             match arg(args, 0, f) {
                 Err(e) => return Err(e),
                 v => v.flat(&mut items),
+            }
+            if items.len() > MAX_ITER_ITEMS {
+                return Err(format!("{name} 列表元素过多（> {MAX_ITER_ITEMS}）"));
             }
             let mut out = vec![];
             for it in items {
@@ -1209,7 +1357,7 @@ fn call_list(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
             let asc = args.len() <= asc_i || arg(args, asc_i, f).truthy();
             let mut ix: Vec<usize> = (0..items.len()).collect();
             ix.sort_by(|a, b| {
-                let o = compare(keys.get(*a).unwrap_or(&Null), keys.get(*b).unwrap_or(&Null));
+                let o = cmp_sort(keys.get(*a).unwrap_or(&Null), keys.get(*b).unwrap_or(&Null));
                 if asc {
                     o
                 } else {
@@ -1284,5 +1432,15 @@ mod tests {
         assert!(parse("FOO(1)").is_err());
         assert!(matches!(run("1/0"), FVal::Err(_)));
         assert_eq!(run("IFERROR(1/0, 0)"), FVal::Num(0.));
+    }
+
+    #[test]
+    fn guards_depth_rept_text_and_sort_stability() {
+        let deep = format!("{}1{}", "(".repeat(100), ")".repeat(100));
+        assert!(parse(&deep).is_err());
+        assert!(matches!(run("REPT(REPT(\"a\", 100), 1000)"), FVal::Err(_)));
+        assert!(matches!(run("TEXT([日期], \"YYYY-%Q\")"), FVal::Err(_)));
+        let mixed = run("SORT(LIST(10, \"b\", TRUE, 2, \"a\"))");
+        assert!(matches!(mixed, FVal::List(v) if v.len() == 5));
     }
 }

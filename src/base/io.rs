@@ -45,10 +45,12 @@ pub fn to_html(b: &Base) -> String {
 }
 
 pub fn csv_escape(v: &str) -> String {
-    if v.contains([',', '"', '\n']) {
-        format!("\"{}\"", v.replace('"', "\"\""))
+    // 防止电子表格软件将 `=` / `+` / `-` / `@` 开头的文本作为公式执行
+    let safe = if v.starts_with(['=', '+', '-', '@', '\t', '\r']) { std::borrow::Cow::Owned(format!("'{v}")) } else { std::borrow::Cow::Borrowed(v) };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
     } else {
-        v.to_string()
+        safe.into_owned()
     }
 }
 
@@ -356,5 +358,7 @@ mod tests {
         let v = t.views.values().next().unwrap().clone();
         let csv = view_csv(&b, &tid, &v);
         assert!(csv.contains("\"王,五\",35,2022/03/04,市场,是"));
+        assert_eq!(csv_escape("=CMD()"), "'=CMD()");
+        assert_eq!(csv_escape("+1,2"), "\"'+1,2\"");
     }
 }

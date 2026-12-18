@@ -131,7 +131,7 @@ pub fn completion_prefix(text: &str) -> Option<(usize, &str)> {
     if !text.starts_with('=') || in_string(text) {
         return None;
     }
-    let start = text.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_')).map(|i| i + 1).unwrap_or(0);
+    let start = text.char_indices().rev().find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '.' || c == '_')).map(|(i, c)| i + c.len_utf8()).unwrap_or(0);
     let prefix = &text[start..];
     let before = text[..start].chars().last()?;
     (!prefix.is_empty() && prefix.starts_with(|c: char| c.is_ascii_alphabetic()) && is_op(before)).then_some((start, prefix))
@@ -167,7 +167,12 @@ pub fn current_call(text: &str) -> Option<(&'static Func, usize)> {
             ',' if depth == 0 => arg += 1,
             '(' if depth == 0 => {
                 let head = &text[..i];
-                let s = head.rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_')).map(|i| i + 1).unwrap_or(0);
+                let s = head
+                    .char_indices()
+                    .rev()
+                    .find(|&(_, ch)| !(ch.is_ascii_alphanumeric() || ch == '.' || ch == '_'))
+                    .map(|(idx, ch)| idx + ch.len_utf8())
+                    .unwrap_or(0);
                 return find(&head[s..]).map(|f| (f, arg));
             }
             '(' => depth -= 1,
@@ -346,10 +351,14 @@ mod tests {
     fn completion_and_call() {
         assert_eq!(completion_prefix("=SU"), Some((1, "SU")));
         assert_eq!(completion_prefix("=A1+vl"), Some((4, "vl")));
+        assert_eq!(completion_prefix("=中文"), None);
+        assert_eq!(completion_prefix("=A1+中文"), None);
         assert_eq!(completion_prefix("abc"), None);
         assert_eq!(candidates("su")[0].name, "SUM");
         let (f, arg) = current_call("=IF(A1>2,SUM(B1,").unwrap();
         assert_eq!((f.name, arg), ("SUM", 1));
+        assert_eq!(current_call("=SUM(中文").map(|(f, a)| (f.name, a)), Some(("SUM", 0)));
+        assert!(current_call("=中文(").is_none());
         let (f, arg) = current_call("=IF(A1>2,SUM(B1),").unwrap();
         assert_eq!((f.name, arg), ("IF", 2));
         assert!(expects_ref("=SUM("));

@@ -279,11 +279,11 @@ fn recent_path() -> std::path::PathBuf {
 
 /// 最近使用的素材（图标名，或 `emoji:<表情>`），最新的在前。
 pub fn recent() -> Vec<String> {
-    RECENT.lock().unwrap().clone()
+    RECENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn push_recent(key: &str) {
-    let mut r = RECENT.lock().unwrap();
+    let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
     r.retain(|k| k != key);
     r.insert(0, key.to_string());
     r.truncate(RECENT_MAX);

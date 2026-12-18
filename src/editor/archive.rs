@@ -52,17 +52,28 @@ fn listing(path: &str, cx: &mut App) -> Listing {
         let entries = cx
             .background_executor()
             .spawn(async move {
-                // UTF-8 语言环境：否则 bsdtar 会把中文文件名转义成 ?
-                let out = std::process::Command::new("/usr/bin/bsdtar")
-                    .arg("-tvf")
+                use std::io::Read;
+                if src == "-" {
+                    return None;
+                }
+                // UTF-8 语言环境：否则 bsdtar 会把中文文件名转义成 ?；限制读取上限 8 MiB 防压缩包列表内存膨胀
+                let mut child = std::process::Command::new("/usr/bin/bsdtar")
+                    .args(["-tv", "-f"])
                     .arg(&src)
                     .env("LC_ALL", "en_US.UTF-8")
+                    .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())
-                    .output()
+                    .spawn()
                     .ok()?;
-                let text = String::from_utf8_lossy(&out.stdout).to_string();
+                let mut raw = Vec::new();
+                if let Some(out) = child.stdout.take() {
+                    let _ = out.take(8 * 1024 * 1024).read_to_end(&mut raw);
+                }
+                let _ = child.kill();
+                let st = child.wait().ok()?;
+                let text = String::from_utf8_lossy(&raw).to_string();
                 let entries = parse(&text);
-                (out.status.success() || !entries.is_empty()).then_some(entries)
+                (st.success() || !entries.is_empty()).then_some(entries)
             })
             .await;
         let l = match entries {
@@ -108,7 +119,7 @@ fn parse(text: &str) -> Vec<(String, u64, bool)> {
 
 fn build(entries: Vec<(String, u64, bool)>) -> Tree {
     let mut root: Vec<Node> = Vec::new();
-    let (mut files, mut total) = (0, 0);
+    let (mut files, mut total) = (0usize, 0u64);
     for (path, size, dir) in entries {
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
         let mut level = &mut root;
@@ -125,23 +136,23 @@ fn build(entries: Vec<(String, u64, bool)>) -> Tree {
             if last && !dir {
                 level[pos].size = size;
                 files += 1;
-                total += size;
+                total = total.saturating_add(size);
             }
             level = &mut level[pos].children;
         }
     }
-    fn finish(nodes: &mut [Node]) -> u64 {
+    fn finish(nodes: &mut [Node], depth: usize) -> u64 {
         nodes.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-        let mut sum = 0;
+        let mut sum = 0u64;
         for n in nodes.iter_mut() {
-            if n.dir {
-                n.size = finish(&mut n.children);
+            if n.dir && depth < 64 {
+                n.size = finish(&mut n.children, depth + 1);
             }
-            sum += n.size;
+            sum = sum.saturating_add(n.size);
         }
         sum
     }
-    finish(&mut root);
+    finish(&mut root, 0);
     Tree { root, files, total }
 }
 

@@ -17,7 +17,8 @@ impl SketchEditor {
     pub(super) fn do_undo(&mut self, cx: &mut Context<Self>) {
         self.finish_edit(cx);
         if let Some(d) = self.undo.pop_back() {
-            self.redo.push(std::mem::replace(&mut self.doc, d));
+            let cur = std::mem::replace(&mut self.doc, d);
+            self.push_redo_doc(cur);
             self.sel.retain(|id| self.doc.get(id).is_some());
             self.multi = None;
             self.commit(cx);
@@ -27,7 +28,8 @@ impl SketchEditor {
     pub(super) fn do_redo(&mut self, cx: &mut Context<Self>) {
         self.finish_edit(cx);
         if let Some(d) = self.redo.pop() {
-            self.undo.push_back(std::mem::replace(&mut self.doc, d));
+            let cur = std::mem::replace(&mut self.doc, d);
+            self.push_undo_doc(cur);
             self.sel.retain(|id| self.doc.get(id).is_some());
             self.commit(cx);
         }

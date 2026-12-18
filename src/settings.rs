@@ -20,7 +20,7 @@ pub fn load(store: &Store) {
     WIDE.store(store.get_kv("wide").as_deref() == Some("1"), Ordering::Relaxed);
     NETWORK.store(store.get_kv("network").as_deref() != Some("0"), Ordering::Relaxed);
     if let Some(a) = store.get_kv("author") {
-        *AUTHOR.lock().unwrap() = Some(a);
+        *AUTHOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
     }
 }
 
@@ -29,6 +29,7 @@ pub fn font_size() -> f32 {
 }
 
 pub fn set_font_size(store: &Store, v: u32) {
+    let v = v.clamp(12, 20);
     FONT_SIZE.store(v, Ordering::Relaxed);
     store.set_kv("font_size", &v.to_string());
 }
@@ -53,10 +54,10 @@ pub fn set_network(store: &Store, v: bool) {
 
 /// 评论作者名，默认「我」。
 pub fn author() -> String {
-    AUTHOR.lock().unwrap().clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "我".to_string())
+    AUTHOR.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "我".to_string())
 }
 
 /// 只更新内存里的作者名（写库由调用方安排）。空字符串表示用默认的「我」。
 pub fn set_author_mem(v: &str) {
-    *AUTHOR.lock().unwrap() = Some(v.to_string());
+    *AUTHOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.to_string());
 }

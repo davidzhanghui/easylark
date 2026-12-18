@@ -75,8 +75,8 @@ impl BaseEditor {
                     .on_click(cx.listener(|this, _, _, cx| this.redo(cx))),
             )
             .child(div().flex_1())
-            .child(div().text_size(px(12.)).text_color(t.text_muted).child("所有修改自动保存在本机"))
-            .child(primary_btn("b-done", "完成", t).ml(px(8.)).on_click(cx.listener(|this, _, _, cx| {
+            .child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::i18n::tr("所有修改自动保存在本机")))
+            .child(primary_btn("b-done", crate::i18n::tr("返回文档"), t).ml(px(8.)).on_click(cx.listener(|this, _, _, cx| {
                 this.commit_cell_edit(cx);
                 cx.emit(BaseEvent::Close);
             })))

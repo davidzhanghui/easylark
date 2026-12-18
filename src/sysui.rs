@@ -4,6 +4,10 @@
 //! 否则内容里的 `\` 或 `"` 会让脚本语法错误（或被注入额外语句）。
 
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static NOTIFY_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+const MAX_NOTIFY_THREADS: usize = 4;
 
 /// 转成 AppleScript 字符串字面量（含两侧引号）。
 pub fn quote(s: &str) -> String {
@@ -23,15 +27,36 @@ pub fn quote(s: &str) -> String {
     out
 }
 
-/// 发一条 macOS 系统通知（后台线程执行，不阻塞调用方）。脚本测试模式下不发。
+/// 发一条 macOS 系统通知（后台线程执行，不阻塞调用方；限制最大并发线程数防止通知风暴）。脚本测试模式下不发。
 pub fn notify(title: &str, body: &str) {
-    if std::env::var_os("STONEBROOK_SCRIPT").is_some() {
+    if cfg!(feature = "dev") && std::env::var_os("STONEBROOK_SCRIPT").is_some() {
+        return;
+    }
+    let cur = NOTIFY_IN_FLIGHT.load(Ordering::Relaxed);
+    if cur >= MAX_NOTIFY_THREADS || NOTIFY_IN_FLIGHT.compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
         return;
     }
     let script = format!("display notification {} with title {}", quote(body), quote(title));
     std::thread::spawn(move || {
-        Command::new("osascript").arg("-e").arg(script).output().ok();
+        Command::new("/usr/bin/osascript").arg("-e").arg(script).output().ok();
+        NOTIFY_IN_FLIGHT.fetch_sub(1, Ordering::Release);
     });
+}
+
+/// 关闭窗口前的异步保存失败确认对话框（返回 true 表示允许关闭）。
+pub fn confirm_dialog(title: &str, message: &str, ok_btn: &str, cancel_btn: &str) -> bool {
+    if cfg!(feature = "dev") && std::env::var_os("STONEBROOK_SCRIPT").is_some() {
+        return true;
+    }
+    let script = format!(
+        "display alert {} message {} as warning buttons {{{}, {}}} default button {}",
+        quote(title),
+        quote(message),
+        quote(cancel_btn),
+        quote(ok_btn),
+        quote(cancel_btn)
+    );
+    Command::new("/usr/bin/osascript").arg("-e").arg(script).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(ok_btn))
 }
 
 /// 启动阶段的致命错误：弹原生对话框（此时还没有窗口），可选「打开数据目录」。阻塞直到用户关闭。

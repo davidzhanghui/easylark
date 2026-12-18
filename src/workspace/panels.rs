@@ -359,7 +359,7 @@ impl Workspace {
                                                     .hover(|s| s.opacity(0.8))
                                                     .child(crate::i18n::tr("查看发布说明"))
                                                     .child(icon("external", 12., t.accent))
-                                                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&page_link))),
+                                                    .on_click(cx.listener(move |_, _, _, cx| crate::ui::open_external_url(&page_link, cx))),
                                             )
                                         }),
                                 )
@@ -694,7 +694,7 @@ impl Workspace {
                                             .hover(|s| s.opacity(0.8))
                                             .child(crate::i18n::tr("查看发布说明"))
                                             .child(icon("external", 12., t.accent))
-                                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&page_url))),
+                                            .on_click(cx.listener(move |_, _, _, cx| crate::ui::open_external_url(&page_url, cx))),
                                     )
                                 }),
                         )
@@ -1580,15 +1580,20 @@ impl Workspace {
                     if let Some(p) = &mut this.palette {
                         p.2 = 0;
                     }
+                    this.palette_scroll.scroll_to_item(0);
                 }
                 InputEvent::Up => {
                     if let Some(p) = &mut this.palette {
                         p.2 = p.2.saturating_sub(1);
+                        let sel = p.2;
+                        this.palette_scroll.scroll_to_item(sel);
                     }
                 }
                 InputEvent::Down => {
                     if let Some(p) = &mut this.palette {
                         p.2 = (p.2 + 1).min(n.saturating_sub(1));
+                        let sel = p.2;
+                        this.palette_scroll.scroll_to_item(sel);
                     }
                 }
                 InputEvent::Submit { .. } => {
@@ -1606,6 +1611,7 @@ impl Workspace {
             cx.notify();
         });
         window.focus(&input.focus_handle(cx));
+        self.palette_scroll.scroll_to_item(0);
         self.palette = Some((input, sub, 0));
         self.more_menu = false;
         cx.notify();
@@ -1618,11 +1624,13 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn render_palette(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn render_palette(&self, t: &Theme, vp_h: Pixels, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (input, _, sel) = self.palette.as_ref()?;
         let q = input.read(cx).text();
         let items = cmd_matches(&q);
         let sel = (*sel).min(items.len().saturating_sub(1));
+        let top_pad = if vp_h < px(600.) { px(28.) } else { px(110.) };
+        let list_max_h = (vp_h - top_pad - px(90.)).max(px(140.)).min(px(400.));
         Some(
             div()
                 .absolute()
@@ -1630,7 +1638,7 @@ impl Workspace {
                 .occlude()
                 .flex()
                 .justify_center()
-                .pt(px(110.))
+                .pt(top_pad)
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -1668,8 +1676,9 @@ impl Workspace {
                         .child(
                             div()
                                 .id("palette-list")
-                                .max_h(px(400.))
+                                .max_h(list_max_h)
                                 .overflow_y_scroll()
+                                .track_scroll(&self.palette_scroll)
                                 .p(px(6.))
                                 .when(items.is_empty(), |d| {
                                     d.child(div().p_4().text_size(px(13.)).text_color(t.text_muted).child(crate::i18n::tr("没有匹配的命令")))

@@ -17,7 +17,7 @@ printf '\n▸ vendored GPUI 的文字排版测试（含避头尾）\n'
 (cd vendor/gpui && CARGO_TARGET_DIR="${GPUI_TEST_TARGET:-$PWD/../../target/gpui-tests}" \
   cargo test --no-default-features --features "font-kit runtime_shaders test-support" --lib text_system::line_wrapper)
 
-printf '\n▸ 正式包配置（--no-default-features）能编译\n'
-cargo check --no-default-features --locked
+printf '\n▸ 正式包配置（--no-default-features）clippy 检查\n'
+cargo clippy --no-default-features --locked -- -D warnings
 
 printf '\n✔ 全部检查通过\n'

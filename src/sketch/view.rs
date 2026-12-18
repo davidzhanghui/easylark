@@ -540,11 +540,31 @@ impl SketchEditor {
         self.view().p(pt(p.x as f32, p.y as f32))
     }
 
-    pub(super) fn snapshot(&mut self) {
-        self.undo.push_back(self.doc.clone());
-        if self.undo.len() > 200 {
-            self.undo.pop_front();
+    pub(super) fn push_undo_doc(&mut self, doc: SketchDoc) {
+        const UNDO_MAX_STEPS: usize = 200;
+        const UNDO_MAX_BYTES: usize = 128 * 1024 * 1024;
+        self.undo.push_back(doc);
+        let mut total: usize = self.undo.iter().map(|d| d.approx_bytes()).sum();
+        while self.undo.len() > 1 && (self.undo.len() > UNDO_MAX_STEPS || total > UNDO_MAX_BYTES) {
+            if let Some(dropped) = self.undo.pop_front() {
+                total = total.saturating_sub(dropped.approx_bytes());
+            }
         }
+    }
+
+    pub(super) fn push_redo_doc(&mut self, doc: SketchDoc) {
+        const REDO_MAX_BYTES: usize = 128 * 1024 * 1024;
+        self.redo.push(doc);
+        let mut total: usize = self.redo.iter().map(|d| d.approx_bytes()).sum();
+        while self.redo.len() > 1 && (self.redo.len() > 200 || total > REDO_MAX_BYTES) {
+            let dropped = self.redo.remove(0);
+            total = total.saturating_sub(dropped.approx_bytes());
+        }
+    }
+
+    pub(super) fn snapshot(&mut self) {
+        let cur = self.doc.clone();
+        self.push_undo_doc(cur);
         self.redo.clear();
     }
 

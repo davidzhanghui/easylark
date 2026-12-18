@@ -232,7 +232,7 @@ pub fn layout(nodes: &[LNode], edges: &[LEdge], dir: Dir, sp: &Spacing) -> Layou
                     None => k.0,
                 };
             }
-            keyed.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.0.partial_cmp(&b.0).unwrap()));
+            keyed.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.total_cmp(&b.0)));
             layers[li] = keyed.into_iter().map(|k| k.2).collect();
             for (i, &v) in layers[li].iter().enumerate() {
                 order_pos[v] = i as f32;
@@ -821,9 +821,9 @@ fn brandes_kopf(layers: &[Vec<usize>], up: &[Vec<usize>], down: &[Vec<usize>], w
         .min_by(|&a, &b| {
             let (la, ha) = extent(&xss[a]);
             let (lb, hb) = extent(&xss[b]);
-            (ha - la).partial_cmp(&(hb - lb)).unwrap()
+            (ha - la).total_cmp(&(hb - lb))
         })
-        .unwrap();
+        .unwrap_or(0);
     let (bmin, bmax) = extent(&xss[best]);
     for (k, xs) in xss.iter_mut().enumerate() {
         if k == best {
@@ -838,7 +838,7 @@ fn brandes_kopf(layers: &[Vec<usize>], up: &[Vec<usize>], down: &[Vec<usize>], w
     let mut x: Vec<f32> = (0..nv)
         .map(|v| {
             let mut c = [xss[0][v], xss[1][v], xss[2][v], xss[3][v]];
-            c.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            c.sort_by(f32::total_cmp);
             (c[1] + c[2]) / 2.
         })
         .collect();

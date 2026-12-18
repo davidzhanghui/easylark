@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub static PIPE_US: AtomicU64 = AtomicU64::new(0);
 /// 最近一次提交（含写库）耗时，微秒
 pub static COMMIT_US: AtomicU64 = AtomicU64::new(0);
-/// 最近一次打开多维表格（从 SQLite 载入）耗时，微秒
+/// 最近一次打开多维表格（等待写队列 flush）耗时，微秒
+pub static FLUSH_US: AtomicU64 = AtomicU64::new(0);
+/// 最近一次打开多维表格（从 SQLite 载入并解码装配）耗时，微秒
 pub static LOAD_US: AtomicU64 = AtomicU64::new(0);
 /// 性能面板是否打开（⌥⌘P，多维表格全屏时也显示自己的指标）
 pub static SHOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
