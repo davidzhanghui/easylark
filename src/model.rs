@@ -1057,6 +1057,18 @@ impl DocContent {
         Ok(Self::from_blocks(d.blocks.into_iter().map(Block::from_value).collect()))
     }
 
+    /// 读取失败或原文备份失败时，不能把错误原因当作备份路径。
+    pub fn read_error_notice(reason: &str) -> Self {
+        Self::from_blocks(vec![
+            Block::new(BlockKind::Title, RichText::plain("无法打开文档")),
+            Block::new(
+                BlockKind::Callout { emoji: "⚠️".into(), color: 0 },
+                RichText::plain("已进入只读保护，未覆盖原始数据。请检查存储空间及目录权限后重新打开。"),
+            ),
+            Block::text(reason),
+        ])
+    }
+
     /// 解析失败时打开的说明文档：告诉用户原始数据备份在哪里。
     pub fn corrupt_notice(backup: &str) -> Self {
         let mut tip =

@@ -101,7 +101,7 @@ impl EntityInputHandler for Editor {
 
     fn replace_text_in_range(&mut self, r: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
         if self.sess.read_only {
-            cx.emit(EditorEvent::Toast(super::reading::READ_ONLY_HINT.into()));
+            cx.emit(EditorEvent::Toast(self.read_only_hint().into()));
             return;
         }
         let t = self.head_text();

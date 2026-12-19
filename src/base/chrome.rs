@@ -361,7 +361,7 @@ impl BaseEditor {
     pub(super) fn render_toolbar(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let v = self.view();
         let total = self.b().table(&self.tid).map(|t| t.records.len()).unwrap_or(0);
-        let shown = self.rows().len();
+        let shown = if self.rows_job.is_some() { None } else { Some(self.rows().len()) };
         let nf = v.filter.conds.len();
         let ns = v.sorts.len();
         let ng = v.groups.len();
@@ -477,13 +477,13 @@ impl BaseEditor {
         }
         bar = bar.child(div().flex_1());
         if kind != ViewKind::Form {
-            bar = bar.child(div().text_size(px(12.)).text_color(t.text_muted).mr(px(8.)).child(if shown == total {
-                format!("共 {total} 条记录")
-            } else {
-                format!("{shown} / {total} 条记录")
+            bar = bar.child(div().text_size(px(12.)).text_color(t.text_muted).mr(px(8.)).child(match shown {
+                None => crate::i18n::tr("计算中…").to_string(),
+                Some(n) if n == total => format!("共 {total} 条记录"),
+                Some(n) => format!("{n} / {total} 条记录"),
             }));
         }
-        if !self.search.trim().is_empty() && kind == ViewKind::Grid {
+        if !self.search.trim().is_empty() && kind == ViewKind::Grid && self.rows_job.is_none() {
             let hits = self.find_hits();
             let n = hits.len();
             let pos = if n == 0 { 0 } else { self.find_pos % n + 1 };

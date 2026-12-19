@@ -75,12 +75,15 @@ fn duplicate_content(mut c: DocContent) -> DocContent {
     c
 }
 
+static SEARCH_TICKET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 struct Switcher {
     input: Entity<LineInput>,
     results: Vec<(String, String, String)>,
     selected: usize,
     scroll: ScrollHandle,
     search_gen: u64,
+    search_error: bool,
     search_task: Option<Task<()>>,
     _sub: Subscription,
 }
@@ -649,15 +652,18 @@ impl Workspace {
                     crate::store::DocLoad::Corrupt { content, corrupt } => (list, current, content, Some(corrupt), true),
                     crate::store::DocLoad::ReadError(msg) | crate::store::DocLoad::CorruptBackupFailed(msg) => {
                         init_notice = Some(msg.clone());
-                        (list, current, DocContent::corrupt_notice(&msg), None, true)
+                        (list, current, DocContent::read_error_notice(&msg), None, true)
                     }
-                    crate::store::DocLoad::NotFound => (list, current, DocContent::new_empty(""), None, false),
+                    crate::store::DocLoad::NotFound => {
+                        init_notice = Some("上次打开的文档不存在，请重新选择文档".into());
+                        (list, current, DocContent::new_empty(""), None, true)
+                    }
                 }
             }
             Err(e) => {
                 let msg = format!("读取文档列表失败：{e}。已进入只读保护模式");
                 init_notice = Some(msg.clone());
-                (vec![], String::new(), DocContent::corrupt_notice(&msg), None, true)
+                (vec![], String::new(), DocContent::read_error_notice(&msg), None, true)
             }
         };
         let last_title = content.title();
@@ -974,7 +980,7 @@ impl Workspace {
     }
 
     fn toggle_read_mode(&mut self, _: &ToggleReadMode, _: &mut Window, cx: &mut Context<Self>) {
-        if self.store.is_doc_blocked(&self.current) {
+        if self.current.is_empty() || self.store.is_doc_blocked(&self.current) {
             self.show_toast_for("当前文档处于只读保护状态，无法解除只读".into(), 4000, cx);
             return;
         }
@@ -997,7 +1003,15 @@ impl Workspace {
             window.focus(&self.editor.focus_handle(cx));
             return;
         }
-        let (content, corrupt) = match self.store.load_detail(id) {
+        self.editor.update(cx, |e, _| e.save_now_queued());
+        let flushed = self.store.flush();
+        let current_missing = self.store.doc_missing(&self.current);
+        if (!flushed || !self.editor.read(cx).is_saved()) && !current_missing {
+            self.show_toast_for("当前文档尚未保存，已保留编辑内容。请重试或导出副本".into(), 6000, cx);
+            return;
+        }
+        let loaded = self.store.load_detail(id);
+        let (content, corrupt) = match loaded {
             crate::store::DocLoad::Loaded(c) => (c, None),
             crate::store::DocLoad::Corrupt { content, corrupt } => (content, Some(corrupt)),
             crate::store::DocLoad::ReadError(e) | crate::store::DocLoad::CorruptBackupFailed(e) => {
@@ -1303,6 +1317,7 @@ impl Workspace {
                 this.update(cx, |this, _| this.exporting_backup = false).ok();
                 return;
             };
+            let errors = store.write_error_count();
             this.update(cx, |this, cx| {
                 this.editor.update(cx, |e, cx| e.save_now(cx));
                 crate::objects::flush_dirty(true);
@@ -1310,7 +1325,14 @@ impl Workspace {
             })
             .ok();
             let dest = path.clone();
-            let res = cx.background_spawn(async move { crate::backup::export(&store, &dest) }).await;
+            let res = cx
+                .background_spawn(async move {
+                    if !store.flush() || store.write_error_count() != errors {
+                        anyhow::bail!("写入失败或超时，已取消备份");
+                    }
+                    crate::backup::export(&store, &dest)
+                })
+                .await;
             this.update(cx, |this, cx| {
                 this.exporting_backup = false;
                 match res {
@@ -1519,8 +1541,9 @@ impl Workspace {
 
     pub fn quit(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, _| e.save_now_queued());
-        crate::flush_all();
-        cx.quit();
+        if crate::confirm_exit(&self.editor, cx) {
+            cx.quit();
+        }
     }
 
     // ───────────── 快速打开 ─────────────
@@ -1535,6 +1558,15 @@ impl Workspace {
         let sub = cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, window, cx| match ev {
             InputEvent::Changed => {
                 if input.read(cx).is_composing() {
+                    SEARCH_TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Some(s) = &mut this.switcher {
+                        s.search_gen += 1;
+                        s.search_task = None;
+                        s.search_error = false;
+                        s.results.clear();
+                        s.selected = 0;
+                        cx.notify();
+                    }
                     return;
                 }
                 this.refresh_switcher(cx);
@@ -1554,6 +1586,9 @@ impl Workspace {
                 }
             }
             InputEvent::Submit { .. } => {
+                if this.switcher.as_ref().is_some_and(|s| s.results.is_empty()) {
+                    return;
+                }
                 let id = this.switcher.as_ref().and_then(|s| s.results.get(s.selected)).map(|r| r.0.clone());
                 this.close_switcher(window, cx);
                 if let Some(id) = id {
@@ -1563,15 +1598,30 @@ impl Workspace {
             InputEvent::Cancel => this.close_switcher(window, cx),
         });
         window.focus(&input.focus_handle(cx));
-        self.switcher = Some(Switcher { input, results: vec![], selected: 0, scroll: ScrollHandle::new(), search_gen: 0, search_task: None, _sub: sub });
+        self.switcher = Some(Switcher {
+            input,
+            results: vec![],
+            selected: 0,
+            scroll: ScrollHandle::new(),
+            search_gen: 0,
+            search_error: false,
+            search_task: None,
+            _sub: sub,
+        });
         self.refresh_switcher(cx);
     }
 
     fn refresh_switcher(&mut self, cx: &mut Context<Self>) {
+        let ticket = SEARCH_TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let Some(s) = &mut self.switcher else { return };
         let q = s.input.read(cx).text().trim().to_string();
         s.search_gen += 1;
         let gen = s.search_gen;
+        s.search_error = false;
+        s.results.clear();
+        s.selected = 0;
+        cx.notify();
+        let session = s.input.entity_id();
         s.scroll.scroll_to_item(0);
         if q.is_empty() {
             s.search_task = None;
@@ -1585,11 +1635,23 @@ impl Workspace {
         let store = self.store.clone();
         s.search_task = Some(cx.spawn(async move |this: WeakEntity<Workspace>, cx: &mut AsyncApp| {
             cx.background_executor().timer(Duration::from_millis(120)).await;
-            let results = cx.background_spawn(async move { store.search_with_reader(&q, 30) }).await;
+            let results = cx
+                .background_spawn(async move {
+                    // Limit concurrent scans even if an in-flight SQLite query outlives its UI task.
+                    static SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                    let _guard = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+                    if SEARCH_TICKET.load(std::sync::atomic::Ordering::Acquire) != ticket {
+                        return Ok(vec![]);
+                    }
+                    store.search_with_reader(&q, 30)
+                })
+                .await;
             this.update(cx, |this, cx| {
                 if let Some(s) = &mut this.switcher {
-                    if s.search_gen == gen {
-                        s.results = results;
+                    if s.search_gen == gen && s.input.entity_id() == session {
+                        s.search_task = None;
+                        s.search_error = results.is_err();
+                        s.results = results.unwrap_or_default();
                         s.selected = 0;
                         s.scroll.scroll_to_item(0);
                         cx.notify();
@@ -1601,6 +1663,7 @@ impl Workspace {
     }
 
     fn close_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        SEARCH_TICKET.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.switcher = None;
         window.focus(&self.editor.focus_handle(cx));
         cx.notify();
@@ -2466,6 +2529,7 @@ impl Workspace {
     fn render_topbar(&self, t: &Theme, sidebar_hidden: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let chars = self.editor.update(cx, |e, _| e.char_count());
         let editor = self.editor.read(cx);
+        let protected = editor.is_protected();
         let saved = editor.is_saved();
         let save_failed = editor.save_has_failed();
         let read_only = editor.is_read_only();
@@ -2546,7 +2610,7 @@ impl Workspace {
                     .gap(px(6.))
                     .text_size(px(12.))
                     .text_color(t.text_muted)
-                    .when(read_only, |d| {
+                    .when(read_only && !protected, |d| {
                         d.child(
                             div()
                                 .id("read-mode-pill")
@@ -2561,20 +2625,30 @@ impl Workspace {
                                 .on_click(cx.listener(|this, _, w, cx| this.toggle_read_mode(&ToggleReadMode, w, cx))),
                         )
                     })
-                    .child(div().size(px(6.)).rounded_full().bg(if save_failed {
+                    .child(div().size(px(6.)).rounded_full().bg(if protected || save_failed {
                         t.fg_palette[1]
                     } else if saved {
                         t.fg_palette[4]
                     } else {
                         t.fg_palette[2]
                     }))
-                    .child(crate::i18n::tr(if save_failed {
-                        "保存失败"
+                    .child(if protected {
+                        crate::i18n::tr("只读保护")
+                    } else if save_failed {
+                        crate::i18n::tr("保存失败")
                     } else if saved {
-                        "已保存到本地"
+                        crate::i18n::tr("已保存到本地")
                     } else {
-                        "保存中…"
-                    }))
+                        crate::i18n::tr("保存中…")
+                    })
+                    .when(save_failed && !protected, |d| {
+                        d.child(div().id("retry-document-save").cursor_pointer().text_color(t.accent).child(crate::i18n::tr("重试")).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.editor.update(cx, |e, cx| e.save_now(cx));
+                                cx.notify();
+                            },
+                        )))
+                    })
                     .child(div().text_color(t.border_strong).child("·"))
                     .child(if crate::i18n::english() {
                         format!("{} char{}", fmt_num(chars), if chars == 1 { "" } else { "s" })
@@ -3122,11 +3196,13 @@ impl Workspace {
                         .child(crate::i18n::tr("立即重启恢复"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.editor.update(cx, |e, _| e.save_now_queued());
-                            crate::flush_all();
-                            if let Some(s) = crate::store::global() {
-                                s.shutdown();
+                            if !crate::confirm_exit(&this.editor, cx) {
+                                return;
                             }
                             if let Some(bundle) = crate::updater::current_bundle() {
+                                if let Some(s) = crate::store::global() {
+                                    s.shutdown();
+                                }
                                 let _ = std::process::Command::new("/usr/bin/open").args(["-n", "--"]).arg(&bundle).spawn();
                                 cx.quit();
                             } else {
@@ -3209,7 +3285,11 @@ impl Workspace {
                                 .track_scroll(&s.scroll)
                                 .p(px(6.))
                                 .when(s.results.is_empty(), |d| {
-                                    d.child(div().px_3().py_4().text_size(px(13.)).text_color(t.text_muted).child(if q.trim().is_empty() {
+                                    d.child(div().px_3().py_4().text_size(px(13.)).text_color(t.text_muted).child(if s.search_error {
+                                        crate::i18n::tr("搜索失败，请稍后重试")
+                                    } else if s.search_task.is_some() || s.input.read(cx).is_composing() {
+                                        crate::i18n::tr("搜索中…")
+                                    } else if q.trim().is_empty() {
                                         crate::i18n::tr("还没有文档")
                                     } else {
                                         crate::i18n::tr("没有找到匹配的文档")

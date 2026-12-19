@@ -650,7 +650,9 @@ impl Editor {
 
     /// 切换到另一篇文档（复用同一个编辑器实例）。
     pub fn load(&mut self, doc_id: String, content: DocContent, cx: &mut Context<Self>) {
-        self.save_now(cx);
+        if !self.store.doc_missing(&self.doc_id) {
+            self.save_now(cx);
+        }
         self.doc_id = doc_id;
         // 标题下的元信息跟着换文档
         let now = crate::store::now_ms();
@@ -962,7 +964,7 @@ impl Editor {
     /// 同 `save_now`，不需要 `Context`（关窗口回调里用）。
     pub fn save_now_queued(&mut self) {
         self.sync_comment_blocks();
-        if !self.dirty {
+        if !self.dirty && !self.save_has_failed() {
             return;
         }
         if self.store.is_doc_blocked(&self.doc_id) {

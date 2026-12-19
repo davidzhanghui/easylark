@@ -49,6 +49,8 @@ pub enum ApplyResult {
 struct RestoreJournal {
     old_dir: PathBuf,
     phase: String,
+    #[serde(default)]
+    original: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,7 +107,7 @@ pub fn export(store: &crate::store::Store, dest: &Path) -> Result<ExportStats> {
             bail!("备份目标路径不能放在应用数据目录内部");
         }
     }
-    let tmp_db = data_dir().join(format!("backup-snapshot-{}.db", new_uuid()));
+    let tmp_db = store.data_dir.join(format!("backup-snapshot-{}.db", new_uuid()));
     let _ = fs::remove_file(&tmp_db);
     // 独立连接执行：不占用界面线程的读连接（大库 VACUUM 期间界面不卡）
     store.snapshot_to(&tmp_db).context("生成数据库快照失败")?;
@@ -123,7 +125,10 @@ pub fn export(store: &crate::store::Store, dest: &Path) -> Result<ExportStats> {
         zw.start_file(DB_FILE, SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).large_file(true)).map_err(zip_err)?;
         stats.bytes += io::copy(&mut File::open(&tmp_db)?, &mut zw)?;
         stats.files += 1;
-        if assets.is_dir() {
+        if assets.try_exists()? {
+            if !assets.is_dir() {
+                bail!("资源目录不可用");
+            }
             add_dir(&mut zw, &assets, &assets, &mut stats)?;
         }
         let file = zw.finish().map_err(zip_err)?;
@@ -192,6 +197,11 @@ pub fn stage_restore(zip_path: &Path) -> Result<()> {
             }
             // enclosed_name 拒绝 `..` 与绝对路径，防止解压逃出目录
             let Some(rel) = f.enclosed_name() else { bail!("备份含非法路径：{}", f.name()) };
+            if rel.components().any(|p| !matches!(p, std::path::Component::Normal(_)))
+                || (rel != Path::new(DB_FILE) && rel != Path::new("manifest.json") && !rel.starts_with("assets"))
+            {
+                bail!("备份包含非预期文件：{}", rel.display());
+            }
             let out = staging.join(rel);
             if f.is_dir() {
                 fs::create_dir_all(&out)?;
@@ -286,60 +296,85 @@ fn active_items() -> Vec<String> {
     vec![DB_FILE.into(), format!("{DB_FILE}-wal"), format!("{DB_FILE}-shm"), "assets".into()]
 }
 
-fn restore_items_from_dir(src: &Path, dst: &Path, remove_existing: bool) -> Result<()> {
+// Keep the journal until the new database has actually opened. If rollback itself
+// is interrupted, already restored items have left old_dir and must not be removed.
+fn read_journal(dir: &Path) -> Result<RestoreJournal> {
+    let j: RestoreJournal = serde_json::from_slice(&fs::read(dir.join(PENDING).join(JOURNAL_FILE))?)?;
+    if j.old_dir.parent() != Some(dir.join("recovery").as_path())
+        || !j.old_dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with("pre-restore-"))
+        || !j.old_dir.is_dir()
+        || j.old_dir.is_symlink()
+    {
+        bail!("恢复日志中的原数据目录无效");
+    }
+    Ok(j)
+}
+
+fn rollback(dir: &Path, j: &RestoreJournal) -> Result<()> {
+    let pending = dir.join(PENDING);
+    let rejected = pending.join("rejected");
+    fs::create_dir_all(&rejected)?;
     for name in active_items() {
-        let s = src.join(&name);
-        if !s.exists() {
-            continue;
-        }
-        let d = dst.join(&name);
-        if remove_existing && d.exists() {
-            if d.is_dir() {
-                fs::remove_dir_all(&d)?;
-            } else {
-                fs::remove_file(&d)?;
+        let old = j.old_dir.join(&name);
+        let active = dir.join(&name);
+        let had = j.original.as_ref().map(|names| names.contains(&name));
+        if old.try_exists()? {
+            if active.try_exists()? {
+                fs::rename(&active, rejected.join(&name))?;
             }
-        }
-        if !d.exists() {
-            fs::rename(&s, &d)?;
+            fs::rename(old, active)?;
+        } else if had == Some(false) && j.phase == "moving_in" && active.try_exists()? {
+            // A freshly opened database may have created new WAL/SHM files.
+            fs::rename(active, rejected.join(&name))?;
+        } else if had == Some(true) && !active.try_exists()? {
+            bail!("无法定位原数据 {name}");
         }
     }
+    fs::rename(pending, dir.join(format!("restore-failed-{}-{}", now_ms(), new_uuid())))?;
     Ok(())
 }
 
-/// 把之前 `apply_pending` 移出的旧数据放回数据目录（恢复后开库失败时使用）。
 pub fn rollback_restore(old_dir: &Path) -> Result<()> {
     let dir = data_dir();
-    restore_items_from_dir(old_dir, &dir, true)
+    let j = read_journal(&dir)?;
+    if j.old_dir != old_dir {
+        bail!("恢复目录不匹配");
+    }
+    rollback(&dir, &j)
+}
+
+pub fn finish_restore() -> Result<()> {
+    let dir = data_dir();
+    let pending = dir.join(PENDING);
+    let mut j = read_journal(&dir)?;
+    j.phase = "done".into();
+    write_atomic(&pending.join(JOURNAL_FILE), &serde_json::to_vec(&j)?)?;
+    let _ = fs::remove_dir_all(pending);
+    Ok(())
 }
 
 /// 启动时（打开数据库之前）调用：若有待恢复的备份，就换入。
 pub fn apply_pending() -> Option<ApplyResult> {
     let dir = data_dir();
     let pending = dir.join(PENDING);
-    if !pending.exists() {
-        return None;
+    match pending.try_exists() {
+        Ok(false) => return None,
+        Err(e) => return Some(ApplyResult::Partial(format!("无法检查待恢复目录：{e}"))),
+        Ok(true) => {}
     }
-    if let Ok(raw) = fs::read(pending.join(JOURNAL_FILE)) {
-        if let Ok(journal) = serde_json::from_slice::<RestoreJournal>(&raw) {
-            if journal.phase != "done" {
-                let rollback_res = restore_items_from_dir(&journal.old_dir, &dir, true);
-                let failed = dir.join(format!("restore-failed-{}-{}", now_ms(), new_uuid()));
-                let _ = fs::rename(&pending, &failed);
-                return Some(match rollback_res {
-                    Ok(()) => ApplyResult::Failed(format!("上次恢复曾意外中断，已尝试恢复原数据，备份目录移至 {}", failed.display())),
-                    Err(e) => ApplyResult::Partial(format!(
-                        "上次恢复意外中断且回滚原数据失败：{e:#}。原数据备份位于 {}，请手动检查后再启动",
-                        journal.old_dir.display()
-                    )),
-                });
-            } else {
-                let _ = fs::remove_file(pending.join(READY_MARKER));
-                let _ = fs::remove_file(pending.join(JOURNAL_FILE));
-                let _ = fs::remove_dir_all(&pending);
-                return None;
-            }
+    if pending.join(JOURNAL_FILE).try_exists().unwrap_or(true) {
+        let j = match read_journal(&dir) {
+            Ok(j) => j,
+            Err(e) => return Some(ApplyResult::Partial(format!("恢复日志不可读，已停止打开资料库：{e}"))),
+        };
+        if j.phase == "done" {
+            let _ = fs::remove_dir_all(pending);
+            return None;
         }
+        return Some(match rollback(&dir, &j) {
+            Ok(()) => ApplyResult::Failed("上次恢复意外中断，已恢复原数据".into()),
+            Err(e) => ApplyResult::Partial(format!("恢复中断且回滚失败：{e:#}，原数据位于 {}", j.old_dir.display())),
+        });
     }
     if !pending.join(READY_MARKER).is_file() {
         let failed = dir.join(format!("restore-failed-{}-{}", now_ms(), new_uuid()));
@@ -368,140 +403,105 @@ pub fn apply_pending() -> Option<ApplyResult> {
     }
 
     match swap_in(&dir, &pending) {
-        Ok((old_dir, warn)) => {
-            let warn = warn.map(|w| format!("（警告：{w}）")).unwrap_or_default();
-            Some(ApplyResult::Ok { message: format!("已从备份恢复，原数据保留在 {}{warn}", old_dir.display()), old_dir })
-        }
-        Err((e, partial_old)) => {
-            let failed = dir.join(format!("restore-failed-{}-{}", now_ms(), new_uuid()));
-            let kept = fs::rename(&pending, &failed).map(|_| format!("，备份内容已移到 {}", failed.display())).unwrap_or_default();
-            Some(match partial_old {
-                Some(old_path) => ApplyResult::Partial(format!(
-                    "从备份恢复失败且未能完整回滚：{e:#}{kept}。当前数据可能处于部分恢复状态，原数据保留在 {}",
-                    old_path.display()
-                )),
-                None => ApplyResult::Failed(format!("从备份恢复失败：{e:#}{kept}。当前数据未改动")),
-            })
+        Ok(old_dir) => Some(ApplyResult::Ok { message: format!("已从备份恢复，原数据保留在 {}", old_dir.display()), old_dir }),
+        Err(e) => {
+            if pending.join(JOURNAL_FILE).try_exists().unwrap_or(true) {
+                return Some(ApplyResult::Partial(format!("换入失败，回滚未完成：{e:#}。请检查 {}", dir.join("recovery").display())));
+            }
+            if pending.exists() {
+                let _ = fs::rename(&pending, dir.join(format!("restore-failed-{}", new_uuid())));
+            }
+            Some(ApplyResult::Failed(format!("换入失败：{e:#}。已保留原数据")))
         }
     }
 }
 
-/// 换入备份。返回 (旧数据目录, 可选清理警告)；失败时返回 (错误, 若回滚未完全成功则附带 old_dir)。
-fn swap_in(dir: &Path, pending: &Path) -> std::result::Result<(PathBuf, Option<String>), (anyhow::Error, Option<PathBuf>)> {
+fn swap_in(dir: &Path, pending: &Path) -> Result<PathBuf> {
     let old = dir.join("recovery").join(format!("pre-restore-{}-{}", now_ms(), new_uuid()));
-    if let Err(e) = fs::create_dir_all(&old) {
-        return Err((e.into(), None));
-    }
-    let journal_path = pending.join(JOURNAL_FILE);
-    let write_journal = |phase: &str| -> Result<()> {
-        let j = RestoreJournal { old_dir: old.clone(), phase: phase.to_string() };
-        write_atomic(&journal_path, serde_json::to_string(&j)?.as_bytes()).map_err(Into::into)
-    };
-    if let Err(e) = write_journal("moving_out") {
-        return Err((e, None));
-    }
-
-    let mut moved_out: Vec<String> = Vec::new();
+    fs::create_dir_all(&old)?;
+    let mut original = vec![];
     for name in active_items() {
-        let p = dir.join(&name);
-        if p.exists() {
-            if let Err(e) = fs::rename(&p, old.join(&name)) {
-                let mut rb_err = None;
-                for m in moved_out.into_iter().rev() {
-                    if let Err(re) = fs::rename(old.join(&m), dir.join(&m)) {
-                        rb_err = Some(re);
-                    }
-                }
-                let _ = fs::remove_file(&journal_path);
-                return if let Some(re) = rb_err {
-                    Err((anyhow!("移出旧数据失败（{e}），且回滚失败（{re}）"), Some(old)))
-                } else {
-                    Err((anyhow!("移出旧数据失败：{e}"), None))
-                };
-            }
-            moved_out.push(name);
+        if dir.join(&name).try_exists()? {
+            original.push(name);
         }
     }
-
-    if let Err(e) = write_journal("moving_in") {
-        let mut rb_err = None;
-        for m in moved_out.into_iter().rev() {
-            if let Err(re) = fs::rename(old.join(&m), dir.join(&m)) {
-                rb_err = Some(re);
-            }
+    let journal = |phase: &str| -> Result<()> {
+        let j = RestoreJournal { old_dir: old.clone(), phase: phase.into(), original: Some(original.clone()) };
+        write_atomic(&pending.join(JOURNAL_FILE), &serde_json::to_vec(&j)?)?;
+        Ok(())
+    };
+    journal("moving_out")?;
+    let moved = (|| -> Result<()> {
+        for name in &original {
+            fs::rename(dir.join(name), old.join(name))?;
         }
-        return if let Some(re) = rb_err { Err((anyhow!("记录恢复日志失败（{e}），且回滚失败（{re}）"), Some(old))) } else { Err((e, None)) };
-    }
-
-    let mut moved_in: Vec<String> = Vec::new();
-    let move_in_res = (|| -> Result<()> {
+        journal("moving_in")?;
         fs::rename(pending.join(DB_FILE), dir.join(DB_FILE))?;
-        moved_in.push(DB_FILE.into());
         if pending.join("assets").is_dir() {
             fs::rename(pending.join("assets"), dir.join("assets"))?;
-            moved_in.push("assets".into());
         } else {
-            fs::create_dir_all(dir.join("assets"))?;
-            moved_in.push("assets".into());
+            fs::create_dir(dir.join("assets"))?;
         }
         Ok(())
     })();
-
-    if let Err(e) = move_in_res {
-        let mut rb_errs: Vec<String> = Vec::new();
-        for m in moved_in.into_iter().rev() {
-            let cur = dir.join(&m);
-            if !cur.exists() {
-                continue;
-            }
-            let back = pending.join(&m);
-            if back.exists() {
-                if cur.is_dir() {
-                    if let Err(re) = fs::remove_dir_all(&cur) {
-                        rb_errs.push(format!("{m}: {re}"));
-                    }
-                } else if let Err(re) = fs::remove_file(&cur) {
-                    rb_errs.push(format!("{m}: {re}"));
-                }
-            } else if let Err(re) = fs::rename(&cur, &back) {
-                rb_errs.push(format!("{m}: {re}"));
-            }
-        }
-        for m in moved_out.into_iter().rev() {
-            let src = old.join(&m);
-            let dst = dir.join(&m);
-            if src.exists() && !dst.exists() {
-                if let Err(re) = fs::rename(&src, &dst) {
-                    rb_errs.push(format!("恢复旧 {m}: {re}"));
-                }
-            }
-        }
-        if rb_errs.is_empty() {
-            let _ = fs::remove_file(&journal_path);
-            return Err((e, None));
-        }
-        return Err((anyhow!("换入备份失败（{e}），回滚遇到错误：{}", rb_errs.join("; ")), Some(old)));
+    if let Err(e) = moved {
+        read_journal(dir).and_then(|j| rollback(dir, &j)).with_context(|| format!("换入失败：{e}，且无法回滚"))?;
+        return Err(e);
     }
-
-    let _ = write_journal("done");
-    let _ = fs::remove_file(pending.join(READY_MARKER));
-    let _ = fs::remove_file(&journal_path);
-    let warn = if let Err(e) = fs::remove_dir_all(pending) {
-        let aside = dir.join(format!("restore-cleanup-{}-{}", now_ms(), new_uuid()));
-        if fs::rename(pending, &aside).is_err() {
-            Some(format!("暂存目录未能清理（{e}），请手动删除 {}", pending.display()))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Ok((old, warn))
+    Ok(old)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_interruptions_keep_a_matching_library_and_allow_retry() {
+        let _env = crate::store::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(new_uuid());
+        let prev = std::env::var_os(crate::store::DATA_DIR_ENV);
+        std::env::set_var(crate::store::DATA_DIR_ENV, &root);
+        let pending = root.join(PENDING);
+        let old = root.join("recovery/pre-restore-test");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(root.join("assets")).unwrap();
+        fs::write(root.join("assets/old"), b"old").unwrap();
+        fs::create_dir_all(&pending).unwrap();
+        fs::write(old.join(DB_FILE), b"old").unwrap();
+        fs::write(pending.join(JOURNAL_FILE), b"{").unwrap();
+        assert!(matches!(apply_pending(), Some(ApplyResult::Partial(_))));
+        let j = RestoreJournal { phase: "moving_out".into(), old_dir: old.clone(), original: Some(vec![DB_FILE.into(), "assets".into()]) };
+        fs::write(pending.join(JOURNAL_FILE), serde_json::to_vec(&j).unwrap()).unwrap();
+        assert!(matches!(apply_pending(), Some(ApplyResult::Failed(_))));
+        assert_eq!(fs::read(root.join(DB_FILE)).unwrap(), b"old");
+        for interrupted in [true, false] {
+            fs::create_dir_all(pending.join("assets")).unwrap();
+            fs::write(pending.join(DB_FILE), b"new").unwrap();
+            fs::write(pending.join("assets/new"), b"new").unwrap();
+            let moved = swap_in(&root, &pending).unwrap();
+            fs::write(root.join(format!("{DB_FILE}-wal")), b"new").unwrap();
+            if interrupted {
+                // Simulate a failed rollback. A second launch must still see the journal.
+                fs::write(pending.join("rejected"), b"conflict").unwrap();
+                assert!(matches!(apply_pending(), Some(ApplyResult::Partial(_))));
+                fs::remove_file(pending.join("rejected")).unwrap();
+                assert!(matches!(apply_pending(), Some(ApplyResult::Failed(_))));
+            } else {
+                rollback_restore(&moved).unwrap();
+            }
+            assert!(apply_pending().is_none());
+            assert_eq!(fs::read(root.join(DB_FILE)).unwrap(), b"old");
+            assert_eq!(fs::read(root.join("assets/old")).unwrap(), b"old");
+            assert!(!root.join("assets/new").exists());
+            assert!(!root.join(format!("{DB_FILE}-wal")).exists());
+        }
+        if let Some(v) = prev {
+            std::env::set_var(crate::store::DATA_DIR_ENV, v)
+        } else {
+            std::env::remove_var(crate::store::DATA_DIR_ENV)
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     /// 导出 → 暂存 → 换入，且 assets 路径变化时文档里的旧路径被改写；旧数据保留在 recovery/。
     #[test]
@@ -528,6 +528,7 @@ mod tests {
         stage_restore(&zip).unwrap();
         assert!(pending_restore_info().is_some());
         assert!(matches!(apply_pending(), Some(ApplyResult::Ok { .. })));
+        finish_restore().unwrap();
         assert_eq!(fs::read(dst.join("assets/pic.png")).unwrap(), b"png-bytes");
         // 落盘的是相对引用；换了数据目录后读出来自动指向新位置
         let c = rusqlite::Connection::open(dst.join(DB_FILE)).unwrap();
@@ -571,6 +572,7 @@ mod tests {
         // 合法备份换入后更新器本机状态 KV 必须被剥离
         stage_restore(&zip).unwrap();
         assert!(matches!(apply_pending(), Some(ApplyResult::Ok { .. })));
+        finish_restore().unwrap();
         let c = rusqlite::Connection::open(dst.join(DB_FILE)).unwrap();
         let upd: Option<String> = c.query_row("SELECT v FROM kv WHERE k = 'pending_update'", [], |r| r.get(0)).ok();
         assert!(upd.is_none());
@@ -581,7 +583,15 @@ mod tests {
         let existing = root.join("existing.zip");
         fs::write(&existing, b"good-backup").unwrap();
         let bad_dest = store.assets_dir().join("inside.zip");
+        fs::write(&bad_dest, b"existing").unwrap();
         assert!(export(&store, &bad_dest).is_err());
+        assert_eq!(fs::read(&bad_dest).unwrap(), b"existing");
+        let saved_assets = src.join("saved-assets");
+        fs::rename(store.assets_dir(), &saved_assets).unwrap();
+        fs::write(store.assets_dir(), b"unreadable").unwrap();
+        assert!(export(&store, &existing).is_err());
+        fs::remove_file(store.assets_dir()).unwrap();
+        fs::rename(saved_assets, store.assets_dir()).unwrap();
         assert_eq!(fs::read(&existing).unwrap(), b"good-backup");
 
         // 模拟 swap_in 换入阶段失败（待恢复目录缺少数据库）：旧库和 assets 必须完整回滚不丢失

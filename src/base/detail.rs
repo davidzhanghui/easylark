@@ -13,6 +13,9 @@ use serde_json::Value;
 
 impl BaseEditor {
     fn detail_nav(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if self.rows_job.is_some() {
+            return;
+        }
         let Some(cur) = self.detail.clone() else { return };
         let rows = self.rows();
         let Some(i) = rows.iter().position(|r| r == &cur) else { return };
@@ -41,7 +44,7 @@ impl BaseEditor {
             let tb = b.table(&self.tid)?;
             tb.view_fields(&v).iter().filter_map(|f| tb.fields.get(f).cloned()).collect()
         };
-        let rows = self.rows();
+        let rows = if self.rows_job.is_some() { std::rc::Rc::new(Vec::new()) } else { self.rows() };
         let pos = rows.iter().position(|r| r == &rid);
         let title = self.b().title(&self.tid, &rid);
         let layout = self.b().table(&self.tid).map(|t| t.meta.detail_layout).unwrap_or(0);

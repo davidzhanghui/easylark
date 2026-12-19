@@ -677,12 +677,23 @@ impl Store {
         self.row("SELECT created, updated FROM docs WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
     }
 
+    /// 文档是否明确不存在于 `docs` 表（仅查询成功且返回 0 行时为 true，读库出错返回 false）。
+    pub fn doc_missing(&self, id: &str) -> bool {
+        !id.is_empty() && matches!(self.try_row("SELECT 1 FROM docs WHERE id = ?1", [id], |_| Ok(())), Ok(None))
+    }
+
     /// 读取文档详情：严格区分不存在、读库错误、JSON 损坏且备份成功、备份失败。
     pub fn load_detail(&self, id: &str) -> DocLoad {
-        self.flush();
+        if !self.flush() {
+            self.blocked_docs.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+            return DocLoad::ReadError("写入尚未完成，请稍后重试".into());
+        }
         let raw = match self.try_row("SELECT content FROM docs WHERE id = ?1", [id], |r| r.get::<_, String>(0)) {
             Ok(Some(r)) => r,
-            Ok(None) => return DocLoad::NotFound,
+            Ok(None) => {
+                self.blocked_docs.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
+                return DocLoad::NotFound;
+            }
             Err(e) => {
                 self.blocked_docs.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string());
                 let msg = format!("读取文档失败：{e}");
@@ -806,7 +817,7 @@ impl Store {
                 let n =
                     tx.execute("UPDATE docs SET title = ?2, content = ?3, plain = ?4, updated = ?5 WHERE id = ?1", params![doc, title, json, plain, now_ms()])?;
                 if n == 0 {
-                    return tx.commit(); // 文档已被永久删除
+                    return Err(rusqlite::Error::QueryReturnedNoRows); // 已删除，不能确认保存成功
                 }
                 let fts: Option<i64> = tx.query_row("SELECT fts FROM docs WHERE id = ?1", [&doc], |r| r.get(0)).optional()?.flatten();
                 let fts = match fts {
@@ -933,15 +944,15 @@ impl Store {
     }
 
     /// 独立只读连接后台搜索（不占用界面线程的 `self.conn` 互斥锁，且摘要裁剪在锁外执行）。
-    pub fn search_with_reader(&self, q: &str, limit: usize) -> Vec<(String, String, String)> {
+    pub fn search_with_reader(&self, q: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
         let q = q.trim();
         if q.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
-        let Ok(mut c) = self.open_reader() else { return vec![] };
-        let Ok(rows) = query_search_rows(&mut c, q, limit) else { return vec![] };
+        let mut c = self.open_reader()?;
+        let rows = query_search_rows(&mut c, q, limit)?;
         drop(c);
-        rows.into_iter().map(|(id, title, plain)| (id, title, snippet(&plain, q))).collect()
+        Ok(rows.into_iter().map(|(id, title, plain)| (id, title, snippet(&plain, q))).collect())
     }
 
     /// 可能引用嵌入对象的全部 JSON：文档（含回收站）、用户模板、同步块（资源回收时扫描引用用）。
@@ -1571,16 +1582,105 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_recovery_dir_protects_document_and_does_not_claim_backup() {
+        let (s, dir) = temp_store("read-only-recovery");
+        let id = s.create(None, &DocContent::new_empty("原始文档"));
+        s.write_sync(|c| c.execute_batch("UPDATE docs SET content='broken-fixture'"));
+        let path = dir.join("recovery");
+        if path.is_dir() {
+            std::fs::remove_dir(&path).unwrap();
+        }
+        std::fs::write(path, b"unavailable").unwrap();
+        let DocLoad::CorruptBackupFailed(msg) = s.load_detail(&id) else { panic!("expected backup error") };
+        assert!(!DocContent::read_error_notice(&msg).plain_text().contains("已完整备份"));
+        assert!(s.is_doc_blocked(&id));
+        s.save(&id, &DocContent::new_empty("禁止覆盖"));
+        assert!(s.flush());
+        assert_eq!(s.with_conn(|c| c.query_row("SELECT content FROM docs WHERE id=?1", [&id], |r| r.get::<_, String>(0))).unwrap(), "broken-fixture");
+        s.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn slow_save_only_acknowledges_the_latest_committed_revision() {
+        let (s, dir) = temp_store("slow-writer");
+        let id = s.create(None, &DocContent::new_empty("初始"));
+        let ack = Arc::new(AtomicU64::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        s.write(None, move |_| {
+            rx.recv().unwrap();
+            Ok(())
+        });
+        for rev in 1..=3 {
+            s.save_with_ack(&id, &DocContent::new_empty(&format!("版本{rev}")), rev, ack.clone(), failed.clone());
+        }
+        assert!(!s.flush_timeout(Duration::from_millis(5)));
+        assert_eq!(ack.load(Ordering::Acquire), 0);
+        tx.send(()).unwrap();
+        assert!(s.flush());
+        assert_eq!(ack.load(Ordering::Acquire), 3);
+        assert_eq!(s.load(&id).unwrap().0.title(), "版本3");
+        s.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_save_does_not_ack_or_replace_body_and_fts() {
+        let (s, dir) = temp_store("retry-save");
+        let id = s.create(None, &DocContent::new_empty("原始文档"));
+        let committed = Arc::new(AtomicU64::new(1));
+        let failed = Arc::new(AtomicBool::new(false));
+        s.write_sync(|c| c.execute_batch("CREATE TRIGGER fail_save BEFORE UPDATE ON docs BEGIN SELECT RAISE(ABORT,'disk error'); END;"));
+        let save = || s.save_with_ack(&id, &DocContent::new_empty("修改文档"), 2, committed.clone(), failed.clone());
+        save();
+        assert!(s.flush());
+        assert!(failed.load(Ordering::Acquire));
+        assert_eq!(committed.load(Ordering::Acquire), 1);
+        assert_eq!(s.load(&id).unwrap().0.title(), "原始文档");
+        assert_eq!(s.search_with_reader("原始文", 10).unwrap().len(), 1);
+        s.write_sync(|c| c.execute_batch("DROP TRIGGER fail_save"));
+        save();
+        assert!(s.flush());
+        assert_eq!(committed.load(Ordering::Acquire), 2);
+        assert!(!failed.load(Ordering::Acquire));
+        assert_eq!(s.search_with_reader("修改", 10).unwrap().len(), 1);
+        assert!(s.search_with_reader("原始文", 10).unwrap().is_empty());
+        s.write_sync(|c| c.execute_batch("DROP TABLE docs_fts"));
+        assert!(s.search_with_reader("修改文", 10).is_err());
+        s.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn doc_missing_distinguishes_purged_docs_and_failed_save() {
+        let (s, dir) = temp_store("doc-missing");
+        let id = s.create(None, &DocContent::new_empty("待删除文档"));
+        assert!(!s.doc_missing(&id));
+        assert!(!s.doc_missing(""));
+        s.purge(&id);
+        assert!(s.doc_missing(&id));
+        let committed = Arc::new(AtomicU64::new(1));
+        let failed = Arc::new(AtomicBool::new(false));
+        s.save_with_ack(&id, &DocContent::new_empty("已删除内容"), 2, committed.clone(), failed.clone());
+        assert!(s.flush());
+        assert!(failed.load(Ordering::Acquire));
+        assert_eq!(committed.load(Ordering::Acquire), 1);
+        s.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn delete_and_restore_updates_fts_and_batch_creates_docs() {
         let (s, dir) = temp_store("batch-fts");
         let ids = s.create_batch(None, vec![DocContent::new_empty("第一篇批次文档"), DocContent::new_empty("第二篇批次文档")]).unwrap();
         assert_eq!(ids.len(), 2);
-        assert_eq!(s.search_with_reader("批次文", 10).len(), 2);
+        assert_eq!(s.search_with_reader("批次文", 10).unwrap().len(), 2);
         s.set_deleted(&ids[0], true);
         let fts_hits: i64 = s.with_conn(|c| c.query_row("SELECT COUNT(*) FROM docs_fts WHERE docs_fts MATCH '\"第一篇\"'", [], |r| r.get(0)).unwrap());
         assert_eq!(fts_hits, 0, "放入回收站后应移除 FTS 条目");
         s.set_deleted(&ids[0], false);
-        assert_eq!(s.search_with_reader("第一篇", 10).len(), 1, "从回收站还原后应恢复 FTS 条目");
+        assert_eq!(s.search_with_reader("第一篇", 10).unwrap().len(), 1, "从回收站还原后应恢复 FTS 条目");
         let mut chunks = String::new();
         s.visit_asset_references(|c| {
             chunks.push_str(c);

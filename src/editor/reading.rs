@@ -14,6 +14,18 @@ use std::sync::Arc;
 pub const READ_ONLY_HINT: &str = "当前为阅读模式，按 ⌥⌘R 或点顶栏「阅读模式」切换回编辑";
 
 impl Editor {
+    pub fn is_protected(&self) -> bool {
+        self.doc_id.is_empty() || self.store.is_doc_blocked(&self.doc_id)
+    }
+
+    pub(super) fn read_only_hint(&self) -> &'static str {
+        if self.is_protected() {
+            "文档读取异常，已禁止编辑以保护原数据"
+        } else {
+            READ_ONLY_HINT
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.sess.read_only
     }
@@ -47,7 +59,7 @@ impl Editor {
             self.replace_all(snap);
             self.core.anchor = self.clamp(self.core.anchor);
             self.core.head = self.clamp(self.core.head);
-            cx.emit(EditorEvent::Toast(READ_ONLY_HINT.into()));
+            cx.emit(EditorEvent::Toast(self.read_only_hint().into()));
         }
         cx.notify();
         true

@@ -194,7 +194,9 @@ impl Workspace {
         let crate::updater::State::Ready { app, .. } = crate::updater::state() else { return };
         self.update_dialog_open = false;
         self.editor.update(cx, |e, _| e.save_now_queued());
-        crate::flush_all();
+        if !crate::confirm_exit(&self.editor, cx) {
+            return;
+        }
         match crate::updater::schedule_install(&app, true) {
             Ok(()) => cx.quit(),
             Err(e) => self.show_toast_for(e.to_string(), 8000, cx),

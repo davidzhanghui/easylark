@@ -5,6 +5,8 @@ mod assets;
 mod autotest;
 mod backup;
 mod base;
+#[cfg(test)]
+mod block_storage_trial;
 mod board;
 mod canvas;
 mod clipboard;
@@ -313,6 +315,11 @@ pub fn flush_all() -> bool {
     true
 }
 
+fn confirm_exit(editor: &gpui::Entity<editor::Editor>, cx: &App) -> bool {
+    (flush_all() && editor.read(cx).is_saved())
+        || sysui::confirm_dialog("仍有未保存的修改", "保存超时或写入失败。取消后可重试或从菜单导出副本。", "仍然退出", "取消")
+}
+
 fn flush_all_windows(cx: &mut App) {
     for win in cx.windows() {
         if let Some(w) = win.downcast::<Workspace>() {
@@ -326,7 +333,11 @@ fn flush_all_windows(cx: &mut App) {
 /// 正常退出：落盘，有下载好的新版本就在退出后装上。
 fn quit_app(cx: &mut App) {
     flush_all_windows(cx);
-    flush_all();
+    let saved =
+        flush_all() && cx.windows().into_iter().filter_map(|w| w.downcast::<Workspace>()).all(|w| w.read(cx).is_ok_and(|ws| ws.editor().read(cx).is_saved()));
+    if !saved && !sysui::confirm_dialog("仍有未保存的修改", "取消后可重试或导出副本。", "仍然退出", "取消") {
+        return;
+    }
     if let Some(s) = store::global() {
         s.shutdown();
     }
@@ -382,9 +393,10 @@ fn main() {
             let mut msg = format!("{e:#}\n\n数据目录：{}", store::data_dir().display());
             match &restore {
                 Some(backup::ApplyResult::Ok { old_dir, .. }) => match backup::rollback_restore(old_dir) {
-                    Ok(()) => {
-                        msg.push_str(&format!("\n\n恢复后的数据库无法打开，已自动将原数据回滚到活动目录（备份保留在 {}），请重新打开轻雀。", old_dir.display()))
-                    }
+                    Ok(()) => msg.push_str(&format!(
+                        "\n\n恢复后的数据库无法打开，已将原数据回滚到活动目录（旧备份目录 {}，失败备份已移至 restore-failed-* 目录），请重新打开轻雀。",
+                        old_dir.display()
+                    )),
                     Err(re) => msg.push_str(&format!("\n\n恢复后的数据库无法打开，且自动回滚失败（{re:#}）。原数据备份在：{}", old_dir.display())),
                 },
                 Some(backup::ApplyResult::Failed(r)) | Some(backup::ApplyResult::Partial(r)) => {
@@ -396,6 +408,13 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if matches!(restore, Some(backup::ApplyResult::Ok { .. })) {
+        if let Err(e) = backup::finish_restore() {
+            sysui::fatal_dialog("无法确认恢复结果", &format!("恢复日志写入失败，下次启动将尝试回滚：{e}"), &store::data_dir());
+            store.shutdown();
+            std::process::exit(1);
+        }
+    }
     // 恢复结果放进存储的提示/错误通道，窗口打开后由工作区以 toast 显示
     match restore {
         Some(backup::ApplyResult::Ok { message, .. }) => store.report_notice(message),
@@ -492,10 +511,7 @@ fn main() {
                 // 关窗口前同步保存；超时或写入失败时弹出系统确认框阻止静默关闭
                 window.on_window_should_close(cx, move |_, cx| {
                     editor.update(cx, |e, _| e.save_now_queued());
-                    if !flush_all() {
-                        return sysui::confirm_dialog("仍有未保存的修改", "保存到本地磁盘超时或发生写入错误，是否仍然强制关闭窗口？", "仍然关闭", "取消");
-                    }
-                    true
+                    confirm_exit(&editor, cx)
                 });
             })
             .ok();

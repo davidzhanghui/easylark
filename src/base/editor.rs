@@ -234,6 +234,63 @@ pub(super) enum Drag {
     },
 }
 
+type RowsKey = (u64, String, String, String, Filter, Vec<SortRule>, Vec<String>);
+
+// Copy records in short UI slices. Table data is Send, the live Base and its
+// formula cache are not. Rebuild the cache only on the worker.
+struct RowsSnapshot {
+    id: String,
+    meta: BaseMeta,
+    tables: HashMap<String, Table>,
+    remaining: Vec<String>,
+}
+
+impl RowsSnapshot {
+    fn new(base: &Base) -> Self {
+        let tables = base
+            .tables
+            .iter()
+            .map(|(id, t)| {
+                let mut copy = Table::default();
+                copy.meta = t.meta.clone();
+                copy.fields = t.fields.clone();
+                copy.views = t.views.clone();
+                copy.records.reserve(t.records.len());
+                copy.order.reserve(t.order.len());
+                (id.clone(), copy)
+            })
+            .collect();
+        Self { id: base.id.clone(), meta: base.meta.clone(), tables, remaining: base.tables.keys().cloned().collect() }
+    }
+
+    fn step(&mut self, base: &Base) -> bool {
+        let start = std::time::Instant::now();
+        while let Some(id) = self.remaining.last() {
+            let src = &base.tables[id];
+            let dst = self.tables.get_mut(id).unwrap();
+            for rid in &src.order[dst.order.len()..] {
+                dst.order.push(rid.clone());
+                if let Some(r) = src.records.get(rid) {
+                    dst.records.insert(rid.clone(), r.clone());
+                }
+                if dst.order.len().is_multiple_of(64) && start.elapsed() >= std::time::Duration::from_millis(2) {
+                    return false;
+                }
+            }
+            self.remaining.pop();
+        }
+        true
+    }
+
+    fn calculate(self, tid: &str, v: &View, search: &str) -> Vec<String> {
+        let mut b = Base::empty(&self.id);
+        b.persist = false;
+        b.meta = self.meta;
+        b.tables = self.tables;
+        b.view_records(tid, v, search)
+    }
+}
+
 pub struct BaseEditor {
     pub obj_id: String,
     pub(super) base: BaseRef,
@@ -257,7 +314,8 @@ pub struct BaseEditor {
     pub(super) toast: Option<(String, usize)>,
     toast_seq: usize,
     pub(super) sidebar: bool,
-    pub(super) rows_cache: Option<((u64, String, String, String, Filter, Vec<SortRule>), Rc<Vec<String>>)>,
+    rows_cache: Option<(RowsKey, Rc<Vec<String>>)>,
+    pub(super) rows_job: Option<(RowsKey, Task<()>)>,
     pub(super) kanban_scroll: ScrollHandle,
     pub(super) gallery_scroll: UniformListScrollHandle,
     pub(super) detail_scroll: ScrollHandle,
@@ -358,6 +416,7 @@ impl BaseEditor {
             toast_seq: 0,
             sidebar: true,
             rows_cache: None,
+            rows_job: None,
             kanban_scroll: ScrollHandle::new(),
             gallery_scroll: UniformListScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
@@ -519,30 +578,87 @@ impl BaseEditor {
         c
     }
 
-    /// 当前视图的记录（筛选 + 搜索 + 排序）。按版本缓存；版本变了先尝试增量更新（只挪动改过的记录）。
+    fn rows_key(&self, v: &View) -> RowsKey {
+        (self.b().ver, self.tid.clone(), self.vid.clone(), self.search.clone(), v.filter.clone(), v.sorts.clone(), v.hidden.clone())
+    }
+
+    fn cached_rows(&mut self, key: &RowsKey, v: &View) -> Option<Rc<Vec<String>>> {
+        let (old, rows) = self.rows_cache.as_mut()?;
+        if old == key {
+            return Some(rows.clone());
+        }
+        if old.0 >= key.0 || old.1 != key.1 || old.2 != key.2 || old.3 != key.3 || old.4 != key.4 || old.5 != key.5 || old.6 != key.6 {
+            return None;
+        }
+        // refresh_rows only changes its input when the incremental path succeeds.
+        if self.base.borrow().refresh_rows(&self.tid, v, &self.search, Rc::make_mut(rows), old.0) {
+            old.0 = key.0;
+            return Some(rows.clone());
+        }
+        None
+    }
+
     pub(super) fn rows(&mut self) -> Rc<Vec<String>> {
         let v = self.view();
-        let ver = self.b().ver;
-        if let Some(((k_ver, k_tid, k_vid, k_search, k_filter, k_sorts), rows)) = &mut self.rows_cache {
-            if *k_tid == self.tid && *k_vid == self.vid && *k_search == self.search && *k_filter == v.filter && *k_sorts == v.sorts {
-                if *k_ver == ver {
-                    return rows.clone();
-                }
-                let old_ver = *k_ver;
-                // 仅当有增量刷新候选时才克隆/写时拷贝；避免先无条件克隆 10 万行再失败丢弃
-                let mut list = (**rows).clone();
-                let ok = self.base.borrow().refresh_rows(&self.tid, &v, &self.search, &mut list, old_ver);
-                if ok {
-                    let rc = Rc::new(list);
-                    *k_ver = ver;
-                    *rows = rc.clone();
-                    return rc;
-                }
-            }
+        let key = self.rows_key(&v);
+        if let Some(rows) = self.cached_rows(&key, &v) {
+            return rows;
         }
         let rows = Rc::new(self.b().view_records(&self.tid, &v, &self.search));
-        self.rows_cache = Some(((ver, self.tid.clone(), self.vid.clone(), self.search.clone(), v.filter, v.sorts), rows.clone()));
+        self.rows_cache = Some((key, rows.clone()));
         rows
+    }
+
+    fn prepare_rows(&mut self, cx: &mut Context<Self>) -> bool {
+        let v = self.view();
+        if self.dash.is_some()
+            || v.kind == ViewKind::Form
+            || (v.sorts.is_empty() && v.filter.conds.is_empty() && self.search.trim().is_empty())
+            || self.b().table(&self.tid).is_none_or(|t| t.records.len() < 5000)
+        {
+            self.rows_job = None;
+            return false;
+        }
+        let key = self.rows_key(&v);
+        if self.rows_job.as_ref().is_some_and(|(k, _)| k == &key) {
+            return true;
+        }
+        self.rows_job = None;
+        if self.cached_rows(&key, &v).is_some() {
+            return false;
+        }
+        let request = key.clone();
+        let job = cx.spawn(async move |this: WeakEntity<BaseEditor>, cx: &mut AsyncApp| {
+            cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+            let mut snapshot = None;
+            loop {
+                let step = this.update(cx, |e, _| {
+                    if e.rows_key(&e.view()) != request {
+                        return None;
+                    }
+                    let base = e.b();
+                    Some(snapshot.get_or_insert_with(|| RowsSnapshot::new(&base)).step(&base))
+                });
+                match step {
+                    Ok(Some(true)) => break,
+                    Ok(Some(false)) => cx.background_executor().timer(std::time::Duration::from_millis(1)).await,
+                    _ => return,
+                }
+            }
+            let tid = request.1.clone();
+            let search = request.3.clone();
+            let rows = cx.background_spawn(async move { snapshot.unwrap().calculate(&tid, &v, &search) }).await;
+            this.update(cx, |e, cx| {
+                if e.rows_key(&e.view()) == request {
+                    e.rows_cache = Some((request, Rc::new(rows)));
+                    e.rows_job = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        self.rows_job = Some((key, job));
+        true
     }
 
     // ───────────── 修改 ─────────────
@@ -1541,7 +1657,10 @@ impl Render for BaseEditor {
             self.fix_current();
         }
         let kind = self.view().kind;
-        let content: AnyElement = if self.dash.is_some() {
+        let pending = self.prepare_rows(cx);
+        let content: AnyElement = if pending {
+            div().flex_1().flex().items_center().justify_center().text_color(t.text_muted).child(crate::i18n::tr("正在更新视图…")).into_any_element()
+        } else if self.dash.is_some() {
             self.render_dashboard(&t, window, cx)
         } else {
             match kind {
@@ -1553,7 +1672,7 @@ impl Render for BaseEditor {
                 ViewKind::Form => self.render_form(&t, window, cx).into_any_element(),
             }
         };
-        let batch = (!self.checked.is_empty() && self.dash.is_none()).then(|| self.render_batch_bar(&t, cx));
+        let batch = (!pending && !self.checked.is_empty() && self.dash.is_none()).then(|| self.render_batch_bar(&t, cx));
         let popup = self.render_popup(&t, window, cx);
         let pick = self.render_pick(&t, cx);
         let detail = self.render_detail(&t, window, cx);
@@ -1684,5 +1803,31 @@ impl crate::editor::FileViewHost for BaseEditor {
     }
     fn image_sizes(&mut self) -> &mut HashMap<String, Option<(u32, u32)>> {
         &mut self.image_sizes
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{Base, RowsSnapshot, SortRule, View, ViewKind};
+
+    #[test]
+    fn snapshot_matches_live_formula_sort_and_survives_later_edits() {
+        let mut b = Base::new_default("snapshot", ViewKind::Grid);
+        b.persist = false;
+        let tid = super::super::stress::build(&mut b, 6000);
+        b.commit();
+        let table = b.table(&tid).unwrap();
+        let mut v = View::new("sorted", ViewKind::Grid);
+        v.sorts.push(SortRule { field: table.field_by_name("金额").unwrap().id.clone(), desc: true });
+        let qty = table.field_by_name("数量").unwrap().id.clone();
+        let expected = b.view_records(&tid, &v, "");
+        let mut snap = RowsSnapshot::new(&b);
+        while !snap.step(&b) {}
+        let rev = b.ver;
+        b.set_cell(&tid, expected.last().unwrap(), &qty, serde_json::json!(100000));
+        b.commit();
+        assert_ne!(rev, b.ver);
+        assert_ne!(expected, b.view_records(&tid, &v, ""));
+        assert_eq!(expected, std::thread::spawn(move || snap.calculate(&tid, &v, "")).join().unwrap());
     }
 }
