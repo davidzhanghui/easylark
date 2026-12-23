@@ -227,14 +227,15 @@ Scripted end-to-end tests (`STONEBROOK_SCRIPT=script.txt`, requires `dev` featur
 
 ---
 
-## "Qing / Easy" Series Family
+## "Qing / Easy" Series Family · [Easy Series](https://easy-series.zkf15138.workers.dev/)
 
 | Product | Chinese Name | Positioning | Repository |
 | --- | --- | --- | --- |
-| **EasyLib** | 轻阅 | Local-first iOS e-book reader & AI companion workspace | [davidzhanghui/easylib](https://github.com/davidzhanghui/easylib) |
-| **EasyGame** | 轻游 | Zero-dependency collection of 31 classic web mini-games | [davidzhanghui/easygame](https://github.com/davidzhanghui/easygame) |
+| **EasyLib** | 轻阅 | Zero-dependency native iOS/iPadOS e-book reader, RSS/AIHOT & AI companion | [davidzhanghui/easylib](https://github.com/davidzhanghui/easylib) |
+| **EasyBook** | 轻书 | 42 classics, 777 question-driven deep book teardowns (static HTML) | [davidzhanghui/easybook](https://github.com/davidzhanghui/easybook) |
+| **EasyGame** | 轻游 | 31 zero-dependency classic mini-games (Web & Tauri v2 desktop) | [davidzhanghui/easygame](https://github.com/davidzhanghui/easygame) |
 | **EasyMail** | 轻邮 | Local-first multi-account macOS email client & archiver | [davidzhanghui/easymail](https://github.com/davidzhanghui/easymail) |
-| **EasyBar** | 轻吧 | Lightweight macOS text-selection floating toolbar & AI companion | [davidzhanghui/easybar](https://github.com/davidzhanghui/easybar) |
+| **EasyBar** | 轻吧 | macOS selection toolbar & 12-in-1 desktop Deck (Pure Swift) | [davidzhanghui/easybar](https://github.com/davidzhanghui/easybar) |
 | **EasyLark** | **轻雀** | **Local-first block editor with boards, sketches, sheets & databases (Rust + GPUI)** | [davidzhanghui/easylark](https://github.com/davidzhanghui/easylark) |
 
 ---
