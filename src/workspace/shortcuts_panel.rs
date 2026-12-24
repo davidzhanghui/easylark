@@ -76,7 +76,7 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn render_shortcuts_panel(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    pub(super) fn render_shortcuts_panel(&self, t: &Theme, vp_h: Pixels, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let panel = self.shortcuts_panel.as_ref()?;
         let mut groups: Vec<(&str, Vec<(&'static str, &'static str)>)> = Vec::new();
         for (action, group, label) in shortcuts::ITEMS {
@@ -105,8 +105,8 @@ impl Workspace {
                 .occlude()
                 .flex()
                 .justify_center()
-                .pt(px(70.))
-                .bg(hsla(0., 0., 0., 0.12))
+                .items_center()
+                .bg(t.overlay)
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_shortcuts(window, cx)))
                 .child(
                     div()
@@ -114,7 +114,7 @@ impl Workspace {
                         .track_focus(&panel.focus)
                         .capture_key_down(cx.listener(Self::shortcuts_key))
                         .w(px(620.))
-                        .max_h(px(680.))
+                        .h(px(680.).min(vp_h - px(84.)))
                         .flex()
                         .flex_col()
                         .bg(t.panel_bg)
@@ -134,7 +134,7 @@ impl Workspace {
                                 .h(px(52.))
                                 .border_b_1()
                                 .border_color(t.border)
-                                .child(icon("command", 16., t.text_muted))
+                                .child(icon("command", 16., t.accent))
                                 .child(div().flex_1().text_size(px(15.)).text_color(t.text).child(crate::i18n::tr("快捷键")))
                                 .child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::i18n::tr("点一行即可修改")))
                                 .when(any_custom, |d| {
@@ -160,12 +160,13 @@ impl Workspace {
                                                 cx.notify();
                                             })),
                                     )
-                                }),
+                                })
+                                .child(icon_button("close-shortcuts", "x", "关闭", cx).on_click(cx.listener(|this, _, w, cx| this.close_shortcuts(w, cx)))),
                         )
                         .when_some(panel.message.clone(), |d, m| {
                             d.child(div().px_4().py(px(8.)).text_size(px(12.)).text_color(t.text_secondary).bg(t.hover).child(m))
                         })
-                        .child(div().id("shortcuts-list").flex_1().overflow_y_scroll().px(px(10.)).pb(px(10.)).children(groups.into_iter().map(
+                        .child(div().id("shortcuts-list").flex_1().min_h(px(0.)).overflow_y_scroll().px(px(10.)).pb(px(10.)).children(groups.into_iter().map(
                             |(group, items)| {
                                 div()
                                     .child(div().px_2().pt(px(14.)).pb(px(4.)).text_size(px(12.)).text_color(t.text_muted).child(crate::i18n::tr(group)))
