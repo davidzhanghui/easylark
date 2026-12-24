@@ -395,6 +395,29 @@ fn resolve_staged_app(version: &str) -> Option<PathBuf> {
     None
 }
 
+/// 从 `codesign -d -r -` 的 stdout 中提取 `designated => ...` 要求，忽略 stderr 的 `Executable=<路径>`。
+/// 兼容 ad-hoc 签名输出的 `# designated => ...` 前缀，统一规范化为 `designated => <表达式>`。
+fn parse_designated_requirement(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        let line = line.trim();
+        let line = line.strip_prefix('#').map_or(line, str::trim_start);
+        line.strip_prefix("designated =>").map(|rest| format!("designated => {}", rest.trim()))
+    })
+}
+
+/// 校验下载包签名要求是否绑定正确标识，并在当前应用绑定固定证书（无 `cdhash`）时要求证书完全一致。
+fn check_requirement_compatibility(app_req: &str, cur_req: Option<&str>) -> Result<()> {
+    if !app_req.contains("identifier \"com.shulan.easylark\"") {
+        bail!("安装包签名标识不匹配");
+    }
+    if let Some(cur) = cur_req {
+        if !cur.contains("cdhash") && cur != app_req {
+            bail!("安装包签名证书与当前应用不一致");
+        }
+    }
+    Ok(())
+}
+
 /// 校验下载/待安装 `.app` 的 macOS 代码签名：必须通过 `--verify --deep --strict`，且绑定 `com.shulan.easylark` 标识；
 /// 若当前运行中的 `.app` 绑定了固定证书（无 `cdhash`），新版本也必须匹配同一签名要求。
 fn verify_bundle_signature(app: &Path) -> Result<()> {
@@ -404,19 +427,15 @@ fn verify_bundle_signature(app: &Path) -> Result<()> {
         bail!("安装包代码签名校验失败");
     }
     let req_out = std::process::Command::new("/usr/bin/codesign").args(["-d", "-r", "-", "--"]).arg(app).output().context("无法读取安装包签名要求")?;
-    let req = String::from_utf8_lossy(&req_out.stderr).to_string() + &String::from_utf8_lossy(&req_out.stdout);
-    if !req.contains("identifier \"com.shulan.easylark\"") {
-        bail!("安装包签名标识不匹配");
+    if !req_out.status.success() {
+        bail!("无法读取安装包签名要求");
     }
-    if let Some(cur) = current_bundle() {
-        if let Ok(cur_out) = std::process::Command::new("/usr/bin/codesign").args(["-d", "-r", "-", "--"]).arg(&cur).output() {
-            let cur_req = String::from_utf8_lossy(&cur_out.stderr).to_string() + &String::from_utf8_lossy(&cur_out.stdout);
-            if !cur_req.contains("cdhash") && cur_req.trim() != req.trim() {
-                bail!("安装包签名证书与当前应用不一致");
-            }
-        }
-    }
-    Ok(())
+    let req = parse_designated_requirement(&String::from_utf8_lossy(&req_out.stdout)).ok_or_else(|| anyhow!("无法解析安装包签名要求"))?;
+    let cur_req = current_bundle().and_then(|cur| {
+        let out = std::process::Command::new("/usr/bin/codesign").args(["-d", "-r", "-", "--"]).arg(&cur).output().ok()?;
+        out.status.success().then(|| parse_designated_requirement(&String::from_utf8_lossy(&out.stdout))).flatten()
+    });
+    check_requirement_compatibility(&req, cur_req.as_deref())
 }
 
 /// 安排安装：启动一个脱离本进程的脚本，等本进程退出后替换 `.app`。调用方随后应正常退出应用。
@@ -959,5 +978,39 @@ mod tests {
             None => std::env::remove_var(crate::store::DATA_DIR_ENV),
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn designated_requirement_ignores_executable_path_and_checks_cert() {
+        let cert_a = "designated => identifier \"com.shulan.easylark\" and certificate leaf = H\"746bdf578063de5305649b870b1ea409be41e9ef\"";
+        let cert_b = "designated => identifier \"com.shulan.easylark\" and certificate leaf = H\"0000000000000000000000000000000000000000\"";
+        let adhoc = "designated => cdhash H\"407f44c92b8d8e0d8ce1b596bc68367c150d1183\"";
+        let adhoc_with_id = "designated => identifier \"com.shulan.easylark\" and cdhash H\"407f44c92b8d8e0d8ce1b596bc68367c150d1183\"";
+        let wrong_id = "designated => identifier \"com.example.other\" and certificate leaf = H\"746bdf578063de5305649b870b1ea409be41e9ef\"";
+
+        // 解析标准与 ad-hoc stdout；忽略空输出与仅含 Executable=... 的内容
+        assert_eq!(parse_designated_requirement(&format!("{cert_a}\n")).as_deref(), Some(cert_a));
+        assert_eq!(parse_designated_requirement("# designated => cdhash H\"407f44c92b8d8e0d8ce1b596bc68367c150d1183\"\n").as_deref(), Some(adhoc));
+        assert_eq!(parse_designated_requirement(""), None);
+        assert_eq!(parse_designated_requirement("Executable=/Applications/轻雀.app/Contents/MacOS/Stonebrook\n"), None);
+
+        // 同一证书通过
+        assert!(check_requirement_compatibility(cert_a, Some(cert_a)).is_ok());
+
+        // 不同证书指纹拒绝
+        let err = check_requirement_compatibility(cert_b, Some(cert_a)).unwrap_err().to_string();
+        assert!(err.contains("安装包签名证书与当前应用不一致"), "unexpected err: {err}");
+
+        // 当前为固定证书、下载包为 ad-hoc（含 cdhash）拒绝
+        let err = check_requirement_compatibility(adhoc_with_id, Some(cert_a)).unwrap_err().to_string();
+        assert!(err.contains("安装包签名证书与当前应用不一致"), "unexpected err: {err}");
+
+        // 当前为 ad-hoc（含 cdhash）、下载包为固定证书放行（支持平滑升级）
+        assert!(check_requirement_compatibility(cert_a, Some(adhoc)).is_ok());
+        assert!(check_requirement_compatibility(cert_a, Some(adhoc_with_id)).is_ok());
+
+        // bundle identifier 不匹配拒绝
+        let err = check_requirement_compatibility(wrong_id, Some(cert_a)).unwrap_err().to_string();
+        assert!(err.contains("安装包签名标识不匹配"), "unexpected err: {err}");
     }
 }
