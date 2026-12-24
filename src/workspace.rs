@@ -176,6 +176,8 @@ pub struct Workspace {
     expanded: HashSet<String>,
     show_sidebar: bool,
     show_outline: bool,
+    // 小窗中主动查看大纲时临时让出文档树的位置，不改写宽窗偏好。
+    prefer_outline: bool,
     focus_mode: bool,
     theme_mode: ThemeMode,
     /// 配色主题（theme_css::list 的选择值；空串为默认）
@@ -410,13 +412,14 @@ impl Workspace {
         self.show_toast(format!("已保存为模板「{name}」"), cx);
     }
 
-    fn render_templates(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_templates(&self, t: &Theme, vp_h: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let new_doc = self.template_picker == Some(true);
         let card = |id: ElementId, ic: &'static str, color: u32, name: String, desc: String| {
             div()
                 .id(id)
                 .w(px(196.))
-                .h(px(118.))
+                .h(px(106.))
+                .flex_none()
                 .p_3()
                 .flex()
                 .flex_col()
@@ -426,16 +429,12 @@ impl Workspace {
                 .border_color(t.border)
                 .bg(t.bg)
                 .cursor_pointer()
-                .hover(|s| s.border_color(t.accent).shadow_md())
-                .child(div().size(px(32.)).rounded(px(8.)).flex().items_center().justify_center().bg(gpui::rgba(color << 8 | 0x22)).child(icon(
-                    ic,
-                    17.,
-                    gpui::rgb(color).into(),
-                )))
+                .hover(|s| s.border_color(t.accent).bg(t.accent_soft))
+                .child(div().h(px(22.)).flex().items_center().child(icon(ic, 17., gpui::rgb(color).into())))
                 .child(div().mt_1().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(name))
                 .child(div().text_size(px(12.)).text_color(t.text_muted).line_height(px(17.)).child(crate::i18n::tr_owned(&desc)))
         };
-        let mut builtin = div().flex().flex_wrap().gap_3();
+        let mut builtin = div().flex_none().flex().flex_wrap().gap_3();
         for (i, b) in crate::templates::BUILTIN.iter().enumerate() {
             builtin = builtin.child(
                 card(("tpl", i).into(), b.icon, b.color, b.name.into(), b.desc.into())
@@ -449,7 +448,7 @@ impl Workspace {
                     this.create_doc(None, DocContent::new_empty(""), w, cx);
                 })));
         }
-        let mut mine = div().flex().flex_wrap().gap_3();
+        let mut mine = div().flex_none().flex().flex_wrap().gap_3();
         for (i, (id, name, json)) in self.template_list.iter().enumerate() {
             let (json, id2) = (json.clone(), id.clone());
             let n = crate::model::blocks_from_json(json.as_str()).map(|b| b.len()).unwrap_or(0);
@@ -504,9 +503,9 @@ impl Workspace {
                 div()
                     .id("tpl-panel")
                     .w(px(680.))
-                    .max_h(px(620.))
+                    .max_h(px(620.).min(vp_h - px(84.)))
                     .overflow_y_scroll()
-                    .p(px(24.))
+                    .p(px(20.))
                     .bg(t.panel_bg)
                     .border_1()
                     .border_color(t.border)
@@ -516,11 +515,22 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(div().text_size(px(18.)).font_weight(FontWeight::BOLD).text_color(t.text).child(if new_doc {
-                        "从模板新建"
-                    } else {
-                        "插入模板"
-                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(crate::i18n::tr(if new_doc {
+                                "从模板新建"
+                            } else {
+                                "插入模板"
+                            })))
+                            .child(icon_button("close-templates", "x", "关闭", cx).on_click(cx.listener(|this, _, w, cx| {
+                                this.template_picker = None;
+                                w.focus(&this.editor.focus_handle(cx));
+                                cx.notify();
+                            }))),
+                    )
                     .child(div().text_size(px(12.)).text_color(t.text_muted).child(crate::i18n::tr("{{今天}} {{本周}} {{时间}} 等变量会自动替换为当前日期")))
                     .child(div().mt_1().text_size(px(13.)).text_color(t.text_secondary).child(crate::i18n::tr("内置模板")))
                     .child(builtin)
@@ -743,6 +753,7 @@ impl Workspace {
             editor,
             expanded,
             show_sidebar: true,
+            prefer_outline: false,
             show_outline,
             focus_mode: false,
             theme_mode,
@@ -878,7 +889,6 @@ impl Workspace {
     }
 
     /// 展开 / 收起右侧评论侧栏。
-    #[cfg(feature = "dev")]
     pub fn toggle_comments_sidebar(&mut self, cx: &mut Context<Self>) {
         self.comments_open = !self.comments_open;
         if self.comments_open {
@@ -1151,14 +1161,58 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_sidebar = !self.show_sidebar;
+    fn visible_panels(&self, width: Pixels) -> (bool, bool, bool) {
+        if self.focus_mode {
+            return (false, false, false);
+        }
+        // 预留正文区域，优先分配用户主动打开的面板。
+        let mut space = width - px(380.);
+        let mut reserve = |wanted: bool, size: f32| {
+            if wanted && space >= px(size) {
+                space -= px(size);
+                true
+            } else {
+                false
+            }
+        };
+        let comments = reserve(self.comments_open, 280.);
+        let mut outline = reserve(self.prefer_outline && self.show_outline, 220.);
+        let sidebar = reserve(self.show_sidebar, 256.);
+        outline = outline || reserve(self.show_outline, 220.);
+        (sidebar, outline, comments)
+    }
+
+    fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
+        let width = window.viewport_size().width;
+        self.show_sidebar = !self.visible_panels(width).0;
         self.focus_mode = false;
+        if self.show_sidebar {
+            self.prefer_outline = false;
+            if !self.visible_panels(width).0 {
+                self.comments_open = false;
+            }
+        }
         cx.notify();
     }
 
-    fn toggle_outline(&mut self, _: &ToggleOutline, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_outline = !self.show_outline;
+    fn toggle_outline(&mut self, _: &ToggleOutline, window: &mut Window, cx: &mut Context<Self>) {
+        let width = window.viewport_size().width;
+        let visible = self.visible_panels(width).1;
+        self.focus_mode = false;
+        if self.prefer_outline && visible {
+            self.prefer_outline = false;
+            if !self.visible_panels(width).1 {
+                cx.notify();
+                return;
+            }
+        }
+        self.show_outline = !visible;
+        if self.show_outline && !self.visible_panels(width).1 {
+            self.prefer_outline = true;
+            if !self.visible_panels(width).1 {
+                self.comments_open = false;
+            }
+        }
         self.store.set_kv("outline", if self.show_outline { "1" } else { "0" });
         cx.notify();
     }
@@ -2224,25 +2278,6 @@ impl Workspace {
         self.render_tree(None, 0, &map, t, &mut rows, cx);
         let trashed: Vec<&DocMeta> = self.docs.iter().filter(|d| d.deleted).collect();
         let trash_count = trashed.len();
-        let nav_item = |id: &'static str, ic: &'static str, label: &'static str, hint: String| {
-            div()
-                .id(id)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.))
-                .h(px(32.))
-                .px(px(10.))
-                .mx(px(8.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_size(px(14.))
-                .text_color(t.text)
-                .hover(|s| s.bg(t.hover))
-                .child(icon(ic, 15., t.text_secondary))
-                .child(div().flex_1().child(crate::i18n::tr(label)))
-                .child(div().text_size(px(11.)).text_color(t.text_muted).child(hint))
-        };
         let theme_icon = match self.theme_mode {
             ThemeMode::System => "monitor",
             ThemeMode::Light => "sun",
@@ -2258,15 +2293,14 @@ impl Workspace {
             .border_r_1()
             .border_color(t.border)
             .child(
-                // 顶部：留出红绿灯位置 + Logo
+                // 保留系统窗口控制区和标题栏拖动区域。
                 div()
-                    .h(px(52.))
+                    .h(px(46.))
+                    .flex_none()
                     .flex()
-                    .flex_row()
-                    .items_end()
+                    .items_center()
                     .justify_end()
-                    .px(px(10.))
-                    .pb(px(6.))
+                    .px(px(12.))
                     .child(div().flex_1().h_full().on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| title_drag(ev, window)))
                     .child(
                         icon_button("collapse", "sidebar", "隐藏侧边栏 ⌘\\", cx)
@@ -2274,17 +2308,15 @@ impl Workspace {
                     ),
             )
             .child(
-                div().flex().flex_row().items_center().gap(px(10.)).px(px(18.)).pb(px(14.)).child(logo(30.)).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(crate::store::APP_NAME))
-                        .child(div().text_size(px(11.)).text_color(t.text_muted).child(format!(
-                            "{} · {}",
-                            crate::store::APP_NAME_EN,
-                            crate::i18n::tr("本地文档")
-                        ))),
-                ),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .pb(px(14.))
+                    .child(logo(26.))
+                    .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(crate::store::APP_NAME))
+                    .child(div().text_size(px(12.)).text_color(t.text_secondary).child(crate::store::APP_NAME_EN)),
             )
             .child(
                 div()
@@ -2295,7 +2327,7 @@ impl Workspace {
                     .gap(px(8.))
                     .h(px(34.))
                     .mx(px(12.))
-                    .mb(px(6.))
+                    .mb(px(8.))
                     .px(px(10.))
                     .rounded(px(8.))
                     .bg(t.bg)
@@ -2311,8 +2343,39 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, w, cx| this.quick_open(&QuickOpen, w, cx))),
             )
             .child(
-                nav_item("nav-new", "plus", "新建文档", crate::shortcuts::hint("stonebrook::NewDoc", cx))
-                    .on_click(cx.listener(|this, _, w, cx| this.new_doc(&NewDoc, w, cx))),
+                div()
+                    .flex()
+                    .mx(px(12.))
+                    .gap(px(6.))
+                    .h(px(34.))
+                    .flex_none()
+                    .child(
+                        div()
+                            .id("nav-new")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .bg(t.accent)
+                            .text_color(gpui::white())
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.88))
+                            .child(icon("plus", 16., gpui::white()))
+                            .child(div().flex_1().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(crate::i18n::tr("新建文档")))
+                            .child(div().text_size(px(11.)).child(crate::shortcuts::hint("stonebrook::NewDoc", cx)))
+                            .on_click(cx.listener(|this, _, w, cx| this.new_doc(&NewDoc, w, cx))),
+                    )
+                    .child(
+                        icon_button("nav-templates", "layout-template", "从模板新建", cx)
+                            .size(px(34.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.bg)
+                            .on_click(cx.listener(|this, _, _, cx| this.open_templates(true, cx))),
+                    ),
             )
             .child({
                 let dragging = cx.has_active_drag();
@@ -2365,7 +2428,9 @@ impl Workspace {
                             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                                 this.import_external_paths(paths.paths().to_vec(), None, window, cx);
                             }))
+                            .font_weight(FontWeight::MEDIUM)
                             .child(crate::i18n::tr("我的文档"))
+                            .when(!root_start, |d| d.child((self.docs.len() - trash_count).to_string()))
                             .when(root_start, |d| d.child(div().text_size(px(11.)).text_color(accent).child(crate::i18n::tr("移到根目录")))),
                     )
                     .child(
@@ -2526,7 +2591,10 @@ impl Workspace {
             )
     }
 
-    fn render_topbar(&self, t: &Theme, sidebar_hidden: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_topbar(&self, t: &Theme, vp: Size<Pixels>, cx: &mut Context<Self>) -> impl IntoElement {
+        let (sidebar, outline, comments) = self.visible_panels(vp.width);
+        let sidebar_hidden = !sidebar;
+        let compact = vp.width < px(850.);
         let chars = self.editor.update(cx, |e, _| e.char_count());
         let editor = self.editor.read(cx);
         let protected = editor.is_protected();
@@ -2556,10 +2624,7 @@ impl Workspace {
             .pr(px(12.))
             .when(sidebar_hidden, |d| {
                 d.child(icon_button("show-sidebar", "sidebar", "显示侧边栏 ⌘\\", cx).on_click(cx.listener(|this, _, w, cx| {
-                    this.focus_mode = false;
-                    this.show_sidebar = true;
-                    let _ = w;
-                    cx.notify();
+                    this.toggle_sidebar(&ToggleSidebar, w, cx);
                 })))
             })
             .child(
@@ -2617,8 +2682,9 @@ impl Workspace {
                                 .px(px(8.))
                                 .py(px(2.))
                                 .rounded(px(10.))
-                                .bg(t.hover)
-                                .text_color(t.text_secondary)
+                                .bg(t.accent_soft)
+                                .text_color(t.accent)
+                                .font_weight(FontWeight::MEDIUM)
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(t.accent))
                                 .child(crate::i18n::tr("阅读模式"))
@@ -2649,11 +2715,12 @@ impl Workspace {
                             },
                         )))
                     })
-                    .child(div().text_color(t.border_strong).child("·"))
-                    .child(if crate::i18n::english() {
-                        format!("{} char{}", fmt_num(chars), if chars == 1 { "" } else { "s" })
-                    } else {
-                        format!("{} 字", fmt_num(chars))
+                    .when(!compact, |d| {
+                        d.child(div().text_color(t.border_strong).child("·")).child(if crate::i18n::english() {
+                            format!("{} char{}", fmt_num(chars), if chars == 1 { "" } else { "s" })
+                        } else {
+                            format!("{} 字", fmt_num(chars))
+                        })
                     }),
             )
             .child(div().w(px(8.)))
@@ -2662,16 +2729,10 @@ impl Workspace {
                 let has_any = !self.editor.read(cx).comments.is_empty();
                 div()
                     .relative()
-                    .child(icon_button("comments-btn", "comment", "评论", cx).when(self.comments_open, |d| d.bg(t.hover)).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.comments_open = !this.comments_open;
-                            this.editor.update(cx, |e, cx| {
-                                e.refresh_comments();
-                                cx.notify();
-                            });
-                            cx.notify();
-                        },
-                    )))
+                    .child(icon_button("comments-btn", "comment", "评论", cx).when(comments, |d| d.bg(t.active)).on_click(cx.listener(|this, _, _, cx| {
+                        this.focus_mode = false;
+                        this.toggle_comments_sidebar(cx);
+                    })))
                     .when(has_any, |d| {
                         d.child(
                             div()
@@ -2694,7 +2755,7 @@ impl Workspace {
             })
             .child(
                 icon_button("outline-btn", "outline", "大纲 ⇧⌘O", cx)
-                    .when(self.show_outline, |d| d.bg(t.hover))
+                    .when(outline, |d| d.bg(t.active))
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_outline(&ToggleOutline, w, cx))),
             )
             .child(icon_button("focus-btn", "focus", "专注模式 ⇧⌘F", cx).on_click(cx.listener(|this, _, w, cx| this.focus_mode(&FocusMode, w, cx))))
@@ -2712,7 +2773,7 @@ impl Workspace {
                                     .anchor(Corner::TopRight)
                                     .offset(point(px(28.), px(34.)))
                                     .snap_to_window_with_margin(px(8.))
-                                    .child(self.render_more_menu(t, cx)),
+                                    .child(self.render_more_menu(t, vp.height, cx)),
                             )
                             .with_priority(5),
                         )
@@ -2720,7 +2781,7 @@ impl Workspace {
             )
     }
 
-    fn render_more_menu(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_more_menu(&self, t: &Theme, vp_h: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let item = |id: &'static str, ic: &'static str, label: &'static str, hint: String| {
             div()
                 .id(id)
@@ -2749,6 +2810,8 @@ impl Workspace {
         }
         div()
             .id("more-menu")
+            .max_h(vp_h - px(60.))
+            .overflow_y_scroll()
             .occlude()
             .w(px(264.))
             .p(px(6.))
@@ -2986,6 +3049,7 @@ impl Workspace {
         }
         let min_level = heads.iter().map(|h| h.1).min().unwrap_or(1);
         let n = heads.len();
+        let active_bg = t.accent_soft;
         let (accent, secondary, text_color, border) = (t.accent, t.text_secondary, t.text, t.border);
         div()
             .w(px(220.))
@@ -3026,7 +3090,7 @@ impl Workspace {
                                             .whitespace_nowrap()
                                             .text_ellipsis()
                                             .text_color(if active { accent } else { secondary })
-                                            .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                                            .when(active, |d| d.bg(active_bg).font_weight(FontWeight::SEMIBOLD))
                                             .hover(|s| s.text_color(text_color))
                                             .when(active, |d| d.child(div().absolute().left(px(-1.)).top(px(7.)).bottom(px(7.)).w(px(2.)).bg(accent)))
                                             .child(text)
@@ -3275,7 +3339,18 @@ impl Workspace {
                                 .text_size(px(16.))
                                 .line_height(px(24.))
                                 .child(icon("search", 18., t.text_muted))
-                                .child(s.input.clone()),
+                                .child(div().flex_1().min_w(px(0.)).child(s.input.clone()))
+                                .when(!q.is_empty() && !s.input.read(cx).is_composing(), |d| {
+                                    d.child(icon_button("clear-query", "x", "清除搜索", cx).on_click(cx.listener(|this, _, window, cx| {
+                                        let Some(s) = &this.switcher else { return };
+                                        if s.input.read(cx).is_composing() {
+                                            return;
+                                        }
+                                        s.input.update(cx, |i, cx| i.set_text("", cx));
+                                        window.focus(&s.input.focus_handle(cx));
+                                        this.refresh_switcher(cx);
+                                    })))
+                                }),
                         )
                         .child(
                             div()
@@ -3359,11 +3434,13 @@ impl Workspace {
                                 .border_color(t.border)
                                 .text_size(px(11.))
                                 .text_color(t.text_muted)
-                                .child(crate::i18n::tr("↑↓ 选择"))
-                                .child(crate::i18n::tr("↵ 打开"))
+                                .when(!s.results.is_empty(), |d| d.child(crate::i18n::tr("↑↓ 选择")).child(crate::i18n::tr("↵ 打开")))
                                 .child(crate::i18n::tr("esc 关闭"))
                                 .child(div().flex_1())
-                                .child(format!("{} 篇文档", self.docs.iter().filter(|d| !d.deleted).count())),
+                                .when(s.search_task.is_none() && !s.search_error && !s.input.read(cx).is_composing(), |d| {
+                                    let n = s.results.len();
+                                    d.child(if crate::i18n::english() { format!("{n} shown") } else { format!("显示 {n} 篇") })
+                                }),
                         ),
                 ),
         )
@@ -3539,22 +3616,7 @@ impl Render for Workspace {
         }
         let t = theme(cx).clone();
         let vp = window.viewport_size();
-        let mut show_sidebar = self.show_sidebar && !self.focus_mode;
-        let mut show_outline = self.show_outline && !self.focus_mode;
-        let mut comments_open = self.comments_open && !self.focus_mode;
-        // 窄窗口自适应：优先保住正文至少 380px，仅在本帧视图层面临时收起辅助栏（不改写用户偏好）
-        let min_body = px(380.);
-        let side_total =
-            |sb: bool, ol: bool, cm: bool| (if sb { px(256.) } else { px(0.) }) + (if ol { px(220.) } else { px(0.) }) + (if cm { px(280.) } else { px(0.) });
-        if side_total(show_sidebar, show_outline, comments_open) + min_body > vp.width {
-            show_outline = false;
-        }
-        if side_total(show_sidebar, show_outline, comments_open) + min_body > vp.width {
-            comments_open = false;
-        }
-        if side_total(show_sidebar, show_outline, comments_open) + min_body > vp.width {
-            show_sidebar = false;
-        }
+        let (show_sidebar, show_outline, comments_open) = self.visible_panels(vp.width);
         div()
             .key_context("Workspace")
             .size_full()
@@ -3639,7 +3701,7 @@ impl Render for Workspace {
                     .flex()
                     .flex_col()
                     .children(self.render_pending_restore_banner(&t, cx))
-                    .child(self.render_topbar(&t, !show_sidebar, cx))
+                    .child(self.render_topbar(&t, vp, cx))
                     .child(
                         div()
                             .flex_1()
@@ -3664,12 +3726,12 @@ impl Render for Workspace {
             .children(self.render_move_picker(&t, vp.height, cx))
             .children(self.render_doc_menu(&t, cx))
             .when(self.about, |d| d.child(self.render_about(&t, cx)))
-            .when(self.template_picker.is_some(), |d| d.child(self.render_templates(&t, cx)))
+            .when(self.template_picker.is_some(), |d| d.child(self.render_templates(&t, vp.height, cx)))
             .children(self.render_base_picker(&t, cx))
-            .when(self.settings_open, |d| d.child(self.render_settings(&t, cx)))
+            .when(self.settings_open, |d| d.child(self.render_settings(&t, vp.height, cx)))
             .when(self.update_dialog_open, |d| d.child(self.render_update_dialog(&t, cx)))
             .children(self.render_palette(&t, vp.height, cx))
-            .children(self.render_shortcuts_panel(&t, cx))
+            .children(self.render_shortcuts_panel(&t, vp.height, cx))
             .children(self.render_confirm(&t, cx))
             .children(self.render_present(window, cx))
             .children(self.render_graph(window, cx))

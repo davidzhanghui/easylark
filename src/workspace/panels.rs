@@ -882,7 +882,7 @@ impl Workspace {
         self.apply_theme(window, cx);
     }
 
-    pub(super) fn render_settings(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_settings(&self, t: &Theme, vp_h: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let seg = |id: &'static str, label: &'static str, on: bool| {
             div()
                 .id(id)
@@ -922,7 +922,7 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap(px(6.))
-                .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text_muted).child(crate::i18n::tr(title)))
+                .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text_secondary).child(crate::i18n::tr(title)))
                 .child(body)
         };
         let kpi = |label: &'static str, value: String, hint: &'static str| {
@@ -1410,7 +1410,8 @@ impl Workspace {
                 div()
                     .id("settings")
                     .w(px(720.))
-                    .h(px(540.))
+                    .max_w(relative(0.97))
+                    .h(px(540.).min(vp_h - px(84.)))
                     .bg(t.panel_bg)
                     .border_1()
                     .border_color(t.border)
@@ -1423,7 +1424,7 @@ impl Workspace {
                     // 左侧导航栏
                     .child(
                         div()
-                            .w(px(184.))
+                            .w(px(164.))
                             .flex_none()
                             .h_full()
                             .bg(t.sidebar_bg)
@@ -1472,8 +1473,8 @@ impl Workspace {
                                             .py(px(7.))
                                             .rounded(px(8.))
                                             .border_1()
-                                            .border_color(if active { t.border } else { gpui::transparent_black() })
-                                            .when(active, |d| d.bg(t.panel_bg).shadow_sm().text_color(t.text).font_weight(FontWeight::MEDIUM))
+                                            .border_color(gpui::transparent_black())
+                                            .when(active, |d| d.bg(t.active).text_color(t.accent).font_weight(FontWeight::SEMIBOLD))
                                             .when(!active, |d| d.text_color(t.text_secondary).hover(|s| s.bg(t.hover).text_color(t.text)))
                                             .cursor_pointer()
                                             .text_size(px(13.))
@@ -1632,14 +1633,16 @@ impl Workspace {
         let items = cmd_matches(&q);
         let sel = (*sel).min(items.len().saturating_sub(1));
         let top_pad = if vp_h < px(600.) { px(28.) } else { px(110.) };
-        let list_max_h = (vp_h - top_pad - px(90.)).max(px(140.)).min(px(400.));
+        let list_max_h = (vp_h - top_pad - px(124.)).max(px(140.)).min(px(400.));
         Some(
             div()
                 .absolute()
                 .inset_0()
                 .occlude()
                 .flex()
-                .justify_center()
+                .flex_col()
+                .items_center()
+                .bg(t.overlay)
                 .pt(top_pad)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -1651,7 +1654,7 @@ impl Workspace {
                 )
                 .child(
                     div()
-                        .w(px(560.))
+                        .w(px(580.))
                         .h_auto()
                         .flex()
                         .flex_col()
@@ -1672,7 +1675,7 @@ impl Workspace {
                                 .h(px(50.))
                                 .border_b_1()
                                 .border_color(t.border)
-                                .child(icon("command", 16., t.text_muted))
+                                .child(icon("command", 18., t.accent))
                                 .child(div().flex_1().text_size(px(15.)).line_height(px(24.)).child(input.clone())),
                         )
                         .child(
@@ -1700,9 +1703,23 @@ impl Workspace {
                                         .when(k == sel, |d| d.bg(t.active))
                                         .hover(|s| s.bg(t.hover))
                                         .child(div().flex_1().text_color(t.text).child(crate::i18n::tr(name)))
-                                        .child(div().text_size(px(12.)).text_color(t.text_muted).child(command_hint(name, key, cx)))
+                                        .when(k == sel, |d| d.font_weight(FontWeight::MEDIUM))
+                                        .child(div().text_size(px(12.)).text_color(t.text_secondary).child(command_hint(name, key, cx)))
                                         .on_click(cx.listener(move |this, _, window, cx| this.run_command(i, window, cx)))
                                 })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(14.))
+                                .px(px(16.))
+                                .py(px(8.))
+                                .border_t_1()
+                                .border_color(t.border)
+                                .text_size(px(11.))
+                                .text_color(t.text_secondary)
+                                .when(!items.is_empty(), |d| d.child(crate::i18n::tr("↑↓ 选择")).child(crate::i18n::tr("↵ 执行")))
+                                .child(crate::i18n::tr("esc 关闭")),
                         ),
                 ),
         )

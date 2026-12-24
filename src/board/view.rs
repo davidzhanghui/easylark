@@ -1284,6 +1284,15 @@ pub(super) use crate::canvas::math::dist_seg;
 
 impl Render for BoardEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 文档导图覆盖整个窗口。在生成首帧绘制快照之前适配，后续保留用户的平移与缩放。
+        if self.preview && !self.fitted {
+            self.canvas_bounds.size = window.viewport_size();
+            self.zoom_to(self.doc.bounds());
+            if self.zoom > 1. {
+                self.zoom_at(self.canvas_bounds.center(), 1. / self.zoom);
+            }
+            self.fitted = true;
+        }
         let t = theme(cx).clone();
         let dark = t.dark;
         let hide = self.editing.as_ref().map(|e| (e.id, e.part));
