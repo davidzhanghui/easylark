@@ -124,10 +124,10 @@ pub fn render(body: &[(usize, String)], theme: &Theme, m: &mut dyn Measure) -> D
         };
         let start = start.ok_or_else(|| DiagramError::new(line, "无法确定开始时间（第一个任务需要写日期）"))?;
         let last = parts.last().copied().unwrap_or("1d");
-        let end = parse_dur(last)
-            .map(|d| start + d)
-            .or_else(|| parse_dt(last, &fmt))
-            .ok_or_else(|| DiagramError::new(line, format!("无法解析时长或结束日期：{last}")))?;
+        let end = match parse_dur(last) {
+            Some(d) => start.checked_add_signed(d).ok_or_else(|| DiagramError::new(line, format!("时长超出日期范围：{last}")))?,
+            None => parse_dt(last, &fmt).ok_or_else(|| DiagramError::new(line, format!("无法解析时长或结束日期：{last}")))?,
+        };
         t.start = start;
         t.end = end.max(start);
         if let Some(id) = id {
@@ -171,29 +171,47 @@ pub fn render(body: &[(usize, String)], theme: &Theme, m: &mut dyn Measure) -> D
         }));
         row += n;
     }
-    // 刻度
-    let step_days = if span_days <= 14. {
-        1
+    // 刻度（大跨度自动按月/年/十年步进，上限 200 个防止卡死或 OOM）
+    let (step_days, step_years) = if span_days <= 14. {
+        (1i64, 0i32)
     } else if span_days <= 70. {
-        7
+        (7, 0)
+    } else if span_days <= 3650. {
+        (30, 0)
+    } else if span_days <= 36500. {
+        (365, 1)
     } else {
-        30
+        (3650, ((span_days / 365. / 60.).ceil() as i32).max(10))
     };
     let mut d = t0.date();
     if step_days == 7 {
-        d -= Duration::days(d.weekday().num_days_from_monday() as i64);
+        d = d.checked_sub_signed(Duration::days(d.weekday().num_days_from_monday() as i64)).unwrap_or(d);
     } else if step_days == 30 {
         d = d.with_day(1).unwrap_or(d);
+    } else if step_years > 0 {
+        d = NaiveDate::from_ymd_opt(d.year(), 1, 1).unwrap_or(d);
     }
-    while d.and_hms_opt(0, 0, 0).unwrap() <= t1 {
-        let x = x_of(d.and_hms_opt(0, 0, 0).unwrap());
+    let mut ticks = 0usize;
+    while ticks < 200 {
+        let Some(dt) = d.and_hms_opt(0, 0, 0) else { break };
+        if dt > t1 {
+            break;
+        }
+        ticks += 1;
+        let x = x_of(dt);
         if x >= label_w - 0.5 {
             let mut l = LineItem::new(vec![pt(x, top - 6.), pt(x, top + total_h)]);
             l.stroke = theme.muted.with_alpha(0.35);
             l.width = 1.;
             l.end = Arrow::None;
             scene.items.push(Item::Line(l));
-            let label = if step_days == 30 { d.format("%Y-%m").to_string() } else { d.format("%m-%d").to_string() };
+            let label = if step_years > 0 {
+                d.format("%Y").to_string()
+            } else if step_days == 30 {
+                d.format("%Y-%m").to_string()
+            } else {
+                d.format("%m-%d").to_string()
+            };
             scene.items.push(Item::Text(TextItem {
                 pos: pt(x, top - 12.),
                 text: label,
@@ -203,12 +221,18 @@ pub fn render(body: &[(usize, String)], theme: &Theme, m: &mut dyn Measure) -> D
                 anchor: Anchor::Middle,
             }));
         }
-        d = if step_days == 30 {
-            let (y, mo) = if d.month() == 12 { (d.year() + 1, 1) } else { (d.year(), d.month() + 1) };
-            NaiveDate::from_ymd_opt(y, mo, 1).unwrap()
+        let next = if step_years > 0 {
+            d.year().checked_add(step_years).and_then(|y| NaiveDate::from_ymd_opt(y, 1, 1))
+        } else if step_days == 30 {
+            let (y, mo) = if d.month() == 12 { (d.year().checked_add(1), 1) } else { (Some(d.year()), d.month() + 1) };
+            y.and_then(|yy| NaiveDate::from_ymd_opt(yy, mo, 1))
         } else {
-            d + Duration::days(step_days)
+            d.checked_add_signed(Duration::days(step_days))
         };
+        match next {
+            Some(nd) if nd > d => d = nd,
+            _ => break,
+        }
     }
     // 今天
     let today = chrono::Local::now().naive_local();

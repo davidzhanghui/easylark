@@ -32,6 +32,30 @@ pub fn valid(spans: &[Span], len: usize) -> bool {
     !spans.is_empty() && spans.iter().map(|s| s.len).sum::<usize>() == len
 }
 
+/// 分段是否与文字长度及 UTF-8 字符边界全部对齐。
+pub fn valid_str(spans: &[Span], text: &str) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    let mut acc = 0usize;
+    for s in spans {
+        acc = match acc.checked_add(s.len) {
+            Some(n) if n <= text.len() && text.is_char_boundary(n) => n,
+            _ => return false,
+        };
+    }
+    acc == text.len()
+}
+
+/// 解析成覆盖全文的 (长度, 样式)；同时校验 UTF-8 字符边界，失效时回退整段 `base`。
+pub fn resolve_str(spans: &[Span], text: &str, base: Fmt) -> Vec<(usize, Fmt)> {
+    if valid_str(spans, text) {
+        spans.iter().map(|s| (s.len, s.fmt)).collect()
+    } else {
+        vec![(text.len(), base)]
+    }
+}
+
 /// 解析成覆盖全文的 (长度, 样式)；没有分段或分段失效时整段用 `base`。
 pub fn resolve(spans: &[Span], len: usize, base: Fmt) -> Vec<(usize, Fmt)> {
     if valid(spans, len) {
@@ -220,5 +244,13 @@ mod tests {
         assert_eq!(p.len(), 2);
         assert_eq!(p[0].1, vec![(2, Fmt::default())]);
         assert_eq!(p[1].1, vec![(1, Fmt::default()), (2, b())]);
+    }
+
+    #[test]
+    fn valid_str_rejects_mid_utf8_char_boundary() {
+        let spans = vec![Span { len: 1, fmt: b() }, Span { len: 2, fmt: Fmt::default() }];
+        assert!(valid(&spans, "中".len()));
+        assert!(!valid_str(&spans, "中"));
+        assert_eq!(resolve_str(&spans, "中", Fmt::default()), vec![(3, Fmt::default())]);
     }
 }

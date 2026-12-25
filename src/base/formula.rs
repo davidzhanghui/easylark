@@ -143,7 +143,12 @@ pub fn fmt_date(ms: i64, fmt: u8) -> String {
 pub fn parse_date(s: &str) -> Option<i64> {
     let s = s.trim().replace(['年', '月'], "-").replace('日', "").replace(['/', '.'], "-");
     let (d, t) = s.split_once(' ').map(|(a, b)| (a.to_string(), Some(b.trim().to_string()))).unwrap_or((s.clone(), None));
-    let parts: Vec<i64> = d.split('-').filter(|x| !x.is_empty()).filter_map(|x| x.parse().ok()).collect();
+    let raw_parts: Vec<&str> = d.trim_matches('-').split('-').collect();
+    // 严格要求每一段均为非空纯 ASCII 数字，禁止跳过非法分段（否则 "SKU-1-2"、"HTTP/1.1" 会被误改写成日期）
+    if raw_parts.is_empty() || raw_parts.iter().any(|x| x.is_empty() || !x.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let parts: Vec<i64> = raw_parts.iter().filter_map(|x| x.parse().ok()).collect();
     let (y, m, day) = match parts.as_slice() {
         [y, m, d] if *y > 31 => (*y as i32, *m as u32, *d as u32),
         [m, d] => (Local::now().year(), *m as u32, *d as u32),
@@ -773,8 +778,22 @@ fn bin(op: &str, x: FVal, y: FVal) -> FVal {
             (Some(a), Some(b)) => match op {
                 "*" => Num(a * b),
                 "/" if b == 0. => Err("除数为 0".into()),
-                "/" => Num(a / b),
-                _ => Num(a.powf(b)),
+                "/" => {
+                    let r = a / b;
+                    if r.is_finite() {
+                        Num(r)
+                    } else {
+                        Err("数值超出范围".into())
+                    }
+                }
+                _ => {
+                    let r = a.powf(b);
+                    if r.is_finite() {
+                        Num(r)
+                    } else {
+                        Err("数值超出范围或无效".into())
+                    }
+                }
             },
             _ => Err(format!("「{}」不是数字", if x.num().is_none() { x.text() } else { y.text() })),
         },
@@ -949,12 +968,20 @@ fn call(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
             }
             let x = num1!(0);
             let d = if args.len() > 1 { num1!(1) } else { 0. };
+            if !d.is_finite() || d.abs() > 300. {
+                return Err("小数位数超出范围".into());
+            }
             let k = 10f64.powi(d as i32);
-            Num(match name {
+            let r = match name {
                 "ROUND" => (x * k).round() / k,
                 "ROUNDUP" => (x * k).abs().ceil().copysign(x) / k,
                 _ => (x * k).abs().floor().copysign(x) / k,
-            })
+            };
+            if r.is_finite() {
+                Num(r)
+            } else {
+                Err("数值超出范围".into())
+            }
         }
         "CEILING" => Num(num1!(0).ceil()),
         "FLOOR" | "INT" => Num(num1!(0).floor()),
@@ -975,7 +1002,14 @@ fn call(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
                 Num(a.rem_euclid(b))
             }
         }
-        "POWER" => Num(num1!(0).powf(num1!(1))),
+        "POWER" => {
+            let r = num1!(0).powf(num1!(1));
+            if r.is_finite() {
+                Num(r)
+            } else {
+                Err("数值超出范围或无效".into())
+            }
+        }
         "IF" => {
             if let Some(e) = need(2) {
                 return e;
@@ -988,28 +1022,60 @@ fn call(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
         }
         "IFS" => {
             for pair in args.chunks(2) {
-                if pair.len() == 2 && ev(&pair[0], f).truthy() {
-                    return ev(&pair[1], f);
+                if pair.len() == 2 {
+                    match ev(&pair[0], f) {
+                        Err(e) => return Err(e),
+                        v if v.truthy() => return ev(&pair[1], f),
+                        _ => {}
+                    }
                 }
             }
             Null
         }
         "SWITCH" => {
             let v = arg(args, 0, f);
+            if matches!(v, Err(_)) {
+                return v;
+            }
             let rest = &args[1.min(args.len())..];
             for pair in rest.chunks(2) {
                 if pair.len() == 1 {
                     return ev(&pair[0], f);
                 }
-                if compare(&v, &ev(&pair[0], f)) == std::cmp::Ordering::Equal {
+                let cv = ev(&pair[0], f);
+                if matches!(cv, Err(_)) {
+                    return cv;
+                }
+                if compare(&v, &cv) == std::cmp::Ordering::Equal {
                     return ev(&pair[1], f);
                 }
             }
             Null
         }
-        "AND" => Bool(args.iter().all(|a| ev(a, f).truthy())),
-        "OR" => Bool(args.iter().any(|a| ev(a, f).truthy())),
-        "NOT" => Bool(!arg(args, 0, f).truthy()),
+        "AND" => {
+            let mut all = true;
+            for a in args {
+                match ev(a, f) {
+                    Err(e) => return Err(e),
+                    v => all = all && v.truthy(),
+                }
+            }
+            Bool(all)
+        }
+        "OR" => {
+            let mut any = false;
+            for a in args {
+                match ev(a, f) {
+                    Err(e) => return Err(e),
+                    v => any = any || v.truthy(),
+                }
+            }
+            Bool(any)
+        }
+        "NOT" => match arg(args, 0, f) {
+            Err(e) => Err(e),
+            v => Bool(!v.truthy()),
+        },
         "ISBLANK" => Bool(arg(args, 0, f).is_null()),
         "IFERROR" => match arg(args, 0, f) {
             Err(_) => arg(args, 1, f),
@@ -1175,9 +1241,8 @@ fn call_date(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
             let Some(month) = (t.month() as i32).checked_add(m) else { return Err("日期无效".into()) };
             let Some(month_next) = month.checked_add(1) else { return Err("日期无效".into()) };
             // 目标月没有这一天时取当月最后一天（1 月 31 日加 1 个月是 2 月 28 日，与 Excel 一致）
-            let first = from_ymd(t.year(), month, 1);
             let last = from_ymd(t.year(), month_next, 0).and_then(ymd).map(|x| x.day() as i32).unwrap_or(28);
-            first.and_then(|d| d.checked_add(((t.day() as i32).min(last) as i64 - 1) * 86_400_000)).map(Date).unwrap_or(Err("日期无效".into()))
+            from_ymd(t.year(), month, (t.day() as i32).min(last)).map(Date).unwrap_or(Err("日期无效".into()))
         }
         "WORKDAY" => {
             let mut d = day_start(date1!(0));
@@ -1248,7 +1313,7 @@ fn call_list(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
             if v.is_empty() {
                 return Null;
             }
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            v.sort_by(|a, b| a.total_cmp(b));
             let m = v.len() / 2;
             Num(if v.len() % 2 == 1 { v[m] } else { (v[m - 1] + v[m]) / 2. })
         }
@@ -1264,17 +1329,32 @@ fn call_list(name: &str, args: &[Expr], f: &mut Ctx) -> FVal {
             }
             Num(1. + list.iter().filter(|v| if asc { **v < x } else { **v > x }).count() as f64)
         }
-        "EXP" => Num(num1!(0).exp()),
+        "EXP" => {
+            let r = num1!(0).exp();
+            if r.is_finite() {
+                Num(r)
+            } else {
+                Err("数值超出范围".into())
+            }
+        }
         "LN" | "LOG" => {
             let x = num1!(0);
-            if x <= 0. {
+            if x <= 0. || !x.is_finite() {
                 return Err("对数的参数必须大于 0".into());
             }
             if name == "LN" {
                 Num(x.ln())
             } else {
                 let base = if args.len() > 1 { num1!(1) } else { 10. };
-                Num(x.ln() / base.ln())
+                if base <= 0. || base == 1. || !base.is_finite() {
+                    return Err("对数的底数必须大于 0 且不等于 1".into());
+                }
+                let r = x.ln() / base.ln();
+                if r.is_finite() {
+                    Num(r)
+                } else {
+                    Err("数值超出范围或无效".into())
+                }
             }
         }
         "PI" => Num(std::f64::consts::PI),
@@ -1442,5 +1522,28 @@ mod tests {
         assert!(matches!(run("TEXT([日期], \"YYYY-%Q\")"), FVal::Err(_)));
         let mixed = run("SORT(LIST(10, \"b\", TRUE, 2, \"a\"))");
         assert!(matches!(mixed, FVal::List(v) if v.len() == 5));
+    }
+
+    #[test]
+    fn non_finite_math_returns_err_and_parse_date_rejects_codes() {
+        assert!(matches!(run("POWER(-1, 0.5)"), FVal::Err(_)));
+        assert!(matches!(run("(-1)^0.5"), FVal::Err(_)));
+        assert!(matches!(run("LOG(10, -2)"), FVal::Err(_)));
+        assert!(matches!(run("LOG(10, 1)"), FVal::Err(_)));
+        assert!(matches!(run("ROUND(1.23, 400)"), FVal::Err(_)));
+        assert!(matches!(run("MEDIAN(LIST(1, 2, POWER(-1, 0.5), 3))"), FVal::Err(_)));
+        assert_eq!(parse_date("SKU-1-2"), None);
+        assert_eq!(parse_date("HTTP/1.1"), None);
+        assert_eq!(parse_date("order-10-5"), None);
+        assert!(parse_date("2026-10-28").is_some());
+    }
+
+    #[test]
+    fn logical_functions_propagate_errors() {
+        assert!(matches!(run("NOT(1/0)"), FVal::Err(_)));
+        assert!(matches!(run("AND(TRUE, 1/0)"), FVal::Err(_)));
+        assert!(matches!(run("OR(FALSE, 1/0)"), FVal::Err(_)));
+        assert!(matches!(run("IFS(1/0, 1, TRUE, 2)"), FVal::Err(_)));
+        assert!(matches!(run("SWITCH(1/0, 1, \"a\", \"b\")"), FVal::Err(_)));
     }
 }

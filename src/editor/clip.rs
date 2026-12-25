@@ -41,6 +41,12 @@ impl Editor {
             }
             out.push(b);
         }
+        if s.block < e.block && self.content.blocks[e.block].collapsed && e == self.slot_end(e.block) {
+            let sub = super::fold::subtree(&self.content.blocks, e.block);
+            for bi in e.block + 1..sub.end {
+                out.push((*self.content.blocks[bi]).clone());
+            }
+        }
         out
     }
 
@@ -97,6 +103,9 @@ impl Editor {
     }
 
     fn paste_inner(&mut self, plain: bool, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
         let clip = clipboard::read();
         // 选中文字时粘贴网址：直接变成链接（代码块 / 源码块里不转成富文本链接）
         let in_source_like = {
@@ -138,8 +147,9 @@ impl Editor {
             if let Some(j) = clip.stonebrook.as_deref().and_then(blocks_from_json) {
                 blocks = j;
                 source = "stonebrook";
-                // 嵌入对象（画板 / 导图 / 表格）粘贴为独立副本，避免两处共用同一份数据
+                // 普通粘贴一律作为独立副本：清除同步块绑定，嵌入对象（画板 / 导图 / 表格）深拷贝
                 for b in &mut blocks {
+                    b.sync = None;
                     if let BlockKind::Embed { id, .. } = &mut b.kind {
                         if let Some(copy) = crate::objects::duplicate(id) {
                             *id = copy;

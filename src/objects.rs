@@ -13,7 +13,7 @@ use ironcalc::base::UserModel;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -86,6 +86,8 @@ struct Entry {
     kind: ObjKind,
     data: ObjData,
     version: u64,
+    /// 最近一次已确认成功提交到 SQLite 的 `version`
+    acked: Arc<AtomicU64>,
     /// 电子表格：最近一次未落盘修改的时间
     dirty_since: Option<Instant>,
 }
@@ -93,10 +95,11 @@ struct Entry {
 /// 内存里最多缓存多少个对象（超出时淘汰最久未用、且没被编辑器持有、没有未落盘修改的）
 const CACHE_CAP: usize = 32;
 
-/// 不能淘汰的对象：有未落盘的修改，或数据还被别处（编辑器、内嵌视图）持有——
+/// 不能淘汰的对象：有未落盘的修改、存在未确认保存的版本，或数据还被别处（编辑器、内嵌视图）持有——
 /// 淘汰后再 `get` 会从数据库读出另一份实例，编辑器手里那份的修改就和缓存脱节了。
 fn pinned(_: &String, e: &Entry) -> bool {
     e.dirty_since.is_some()
+        || e.acked.load(Ordering::Acquire) < e.version
         || match &e.data {
             ObjData::Board(a) => Arc::strong_count(a) > 1,
             ObjData::Sketch(a) => Arc::strong_count(a) > 1,
@@ -185,20 +188,44 @@ pub fn sheet_from_bytes(bytes: &[u8]) -> Option<UserModel<'static>> {
     res
 }
 
+/// 从电子表格存储字节中解析跨表引用（`xrefs[*].obj`）。扩展头损坏或 JSON 无法解析时返回 `Err`，避免 GC 误删源表。
+pub(crate) fn extract_sheet_xrefs(bytes: &[u8]) -> Result<Vec<String>, String> {
+    if bytes.len() < 12 || &bytes[..8] != EXT_MAGIC {
+        return Ok(Vec::new());
+    }
+    let n = u32::from_le_bytes(bytes[8..12].try_into().map_err(|_| "扩展头长度字段损坏")?) as usize;
+    let start = 12usize.checked_add(n).ok_or_else(|| "扩展头长度溢出".to_string())?;
+    let tail = bytes.get(start..).ok_or_else(|| "扩展头长度越界".to_string())?;
+    if tail.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(Vec::new());
+    }
+    let ext: crate::sheet::ext::Ext = serde_json::from_slice(tail).map_err(|e| format!("扩展数据 JSON 解析失败：{e}"))?;
+    Ok(ext.sheets.values().flat_map(|s| s.xrefs.iter().map(|x| x.obj.clone())).collect())
+}
+
 /// 把对象交给写线程保存。画板在写线程里序列化；表格 / 多维表格元数据在这里编码（必须在界面线程）。
-/// 编码失败时写线程不写入并上报错误（不会用空内容覆盖原数据）。
-fn persist(store: &Store, id: &str, kind: ObjKind, data: &ObjData) {
+/// 编码失败时写线程不写入并上报错误（不会用空内容覆盖原数据）；仅事务提交成功后才推进 `acked`。
+fn persist(store: &Store, id: &str, kind: ObjKind, data: &ObjData, ver: u64, acked: Arc<AtomicU64>) {
     let json_err = |e: serde_json::Error| e.to_string();
+    let on_saved = move || {
+        acked.fetch_max(ver, Ordering::Release);
+    };
     match data {
         ObjData::Board(b) => {
             let b = b.clone();
-            store.save_object_with(id, kind.as_str(), move || crate::assets::encode(&*b).map_err(json_err));
+            store.save_object_with_ack(id, kind.as_str(), move || crate::assets::encode(&*b).map_err(json_err), on_saved);
         }
-        ObjData::Sheet(s) => store.save_object(id, kind.as_str(), Ok(sheet_to_bytes(&s.borrow()))),
-        ObjData::Base(b) => store.save_object(id, kind.as_str(), b.borrow().meta_bytes().map_err(json_err)),
+        ObjData::Sheet(s) => {
+            let bytes = Ok(sheet_to_bytes(&s.borrow()));
+            store.save_object_with_ack(id, kind.as_str(), move || bytes, on_saved);
+        }
+        ObjData::Base(b) => {
+            let bytes = b.borrow().meta_bytes().map_err(json_err);
+            store.save_object_with_ack(id, kind.as_str(), move || bytes, on_saved);
+        }
         ObjData::Sketch(d) => {
             let d = d.clone();
-            store.save_object_with(id, kind.as_str(), move || crate::assets::encode(&*d).map_err(json_err));
+            store.save_object_with_ack(id, kind.as_str(), move || crate::assets::encode(&*d).map_err(json_err), on_saved);
         }
     }
 }
@@ -224,19 +251,51 @@ fn default_data(id: &str, kind: ObjKind) -> ObjData {
     }
 }
 
-/// 多维表格的字段 / 记录 / 视图逐行存在 base_* 表里，新建时先整体写入。
+/// 多维表格的字段 / 记录 / 视图与 `objects` 元数据必须在同一事务中整体写入。
 fn new_base(id: &str, mut b: crate::base::Base) -> crate::base::Base {
     debug_assert_eq!(b.id, id);
     b.persist = store().is_some();
-    b.save_all();
     b
 }
 
+/// 推进多维表格缓存条目的版本并返回 `(ver, acked)`，供单事务提交回执使用。
+pub(crate) fn bump_base_version(id: &str) -> Option<(u64, Arc<AtomicU64>)> {
+    OBJS.with(|o| {
+        let mut o = o.borrow_mut();
+        let e = o.get_mut(id)?;
+        let ver = next_ver();
+        e.version = ver;
+        Some((ver, e.acked.clone()))
+    })
+}
+
+fn insert_base(id: &str, b: crate::base::Base) {
+    let ver = next_ver();
+    let acked = if store().is_some() { Arc::new(AtomicU64::new(0)) } else { Arc::new(AtomicU64::new(ver)) };
+    b.save_all_with_ack(ver, acked.clone());
+    OBJS.with(|o| {
+        o.borrow_mut()
+            .insert(id.to_string(), Entry { kind: ObjKind::Base, data: ObjData::Base(Rc::new(RefCell::new(b))), version: ver, acked, dirty_since: None })
+    });
+}
+
 fn insert(id: &str, kind: ObjKind, data: ObjData) {
-    if let Some(s) = store() {
-        persist(&s, id, kind, &data);
+    if let ObjData::Base(b) = &data {
+        let ver = next_ver();
+        let acked = if store().is_some() { Arc::new(AtomicU64::new(0)) } else { Arc::new(AtomicU64::new(ver)) };
+        b.borrow().save_all_with_ack(ver, acked.clone());
+        OBJS.with(|o| o.borrow_mut().insert(id.to_string(), Entry { kind, data, version: ver, acked, dirty_since: None }));
+        return;
     }
-    OBJS.with(|o| o.borrow_mut().insert(id.to_string(), Entry { kind, data, version: next_ver(), dirty_since: None }));
+    let ver = next_ver();
+    let acked = if let Some(s) = store() {
+        let a = Arc::new(AtomicU64::new(0));
+        persist(&s, id, kind, &data, ver, a.clone());
+        a
+    } else {
+        Arc::new(AtomicU64::new(ver))
+    };
+    OBJS.with(|o| o.borrow_mut().insert(id.to_string(), Entry { kind, data, version: ver, acked, dirty_since: None }));
 }
 
 /// 新建对象并立即排队落盘。
@@ -297,7 +356,10 @@ pub fn load(id: &str) -> Result<ObjData, LoadError> {
     }
     let store = store().ok_or(LoadError::NoStore)?;
     let (kind, data) = load_from(&store, id)?;
-    OBJS.with(|o| o.borrow_mut().insert(id.to_string(), Entry { kind, data: data.clone(), version: next_ver(), dirty_since: None }));
+    let ver = next_ver();
+    OBJS.with(|o| {
+        o.borrow_mut().insert(id.to_string(), Entry { kind, data: data.clone(), version: ver, acked: Arc::new(AtomicU64::new(ver)), dirty_since: None })
+    });
     Ok(data)
 }
 
@@ -351,7 +413,7 @@ pub fn board(id: &str) -> Option<Arc<BoardDoc>> {
 pub fn create_base(kind: crate::base::ViewKind) -> String {
     let id = crate::store::new_uuid();
     let b = new_base(&id, crate::base::Base::new_default(&id, kind));
-    insert(&id, ObjKind::Base, ObjData::Base(Rc::new(RefCell::new(b))));
+    insert_base(&id, b);
     id
 }
 
@@ -359,7 +421,7 @@ pub fn create_base(kind: crate::base::ViewKind) -> String {
 pub fn create_base_preset(preset: &str) -> String {
     let id = crate::store::new_uuid();
     let b = new_base(&id, crate::base::Base::new_preset(&id, preset));
-    insert(&id, ObjKind::Base, ObjData::Base(Rc::new(RefCell::new(b))));
+    insert_base(&id, b);
     id
 }
 
@@ -397,19 +459,24 @@ pub fn sheet(id: &str) -> Option<Sheet> {
 /// 更新对象并排队保存（电子表格只标脏，停手后再编码）。
 pub fn update(id: &str, data: ObjData) {
     let mut cached = true;
-    let kind = OBJS.with(|o| {
+    let ver = next_ver();
+    let pending = OBJS.with(|o| {
         let mut o = o.borrow_mut();
         let Some(e) = o.get_mut(id) else {
             cached = false;
             return None;
         };
         e.data = data.clone();
-        e.version = next_ver();
+        e.version = ver;
         if e.kind == ObjKind::Sheet {
             set_dirty(&mut e.dirty_since, Some(Instant::now()));
             return None;
         }
-        Some(e.kind)
+        if store().is_none() {
+            e.acked.fetch_max(ver, Ordering::Release);
+            return None;
+        }
+        Some((e.kind, e.acked.clone()))
     });
     if !cached {
         // 损坏的对象绝不能写（会覆盖备份前的原始数据）；编辑入口已拦截，这里兜底并让用户知道
@@ -421,20 +488,22 @@ pub fn update(id: &str, data: ObjData) {
         }
         // 已被缓存淘汰的对象：数据就是调用方给的最新版本，放回缓存并照常保存
         let kind = kind_of(&data);
-        OBJS.with(|o| o.borrow_mut().insert(id.to_string(), Entry { kind, data: data.clone(), version: next_ver(), dirty_since: None }));
-        if kind == ObjKind::Sheet {
-            OBJS.with(|o| {
-                if let Some(e) = o.borrow_mut().get_mut(id) {
-                    set_dirty(&mut e.dirty_since, Some(Instant::now()));
-                }
-            });
-        } else if let Some(store) = store() {
-            persist(&store, id, kind, &data);
+        let acked = if store().is_some() { Arc::new(AtomicU64::new(0)) } else { Arc::new(AtomicU64::new(ver)) };
+        OBJS.with(|o| {
+            o.borrow_mut().insert(
+                id.to_string(),
+                Entry { kind, data: data.clone(), version: ver, acked: acked.clone(), dirty_since: (kind == ObjKind::Sheet).then(Instant::now) },
+            )
+        });
+        if kind != ObjKind::Sheet {
+            if let Some(store) = store() {
+                persist(&store, id, kind, &data, ver, acked);
+            }
         }
         return;
     }
-    if let (Some(kind), Some(store)) = (kind, store()) {
-        persist(&store, id, kind, &data);
+    if let (Some((kind, acked)), Some(store)) = (pending, store()) {
+        persist(&store, id, kind, &data, ver, acked);
     }
 }
 
@@ -443,27 +512,53 @@ pub fn has_dirty() -> bool {
     DIRTY_COUNT.load(Ordering::Acquire) > 0
 }
 
+/// 所有缓存中的对象是否均已成功落盘且无待入队修改。
+pub fn all_saved() -> bool {
+    !has_dirty() && OBJS.with(|o| o.borrow().iter_values().all(|e| e.acked.load(Ordering::Acquire) >= e.version))
+}
+
+/// 对此前保存失败（`acked < version` 且非正在防抖）的缓存对象重新触发持久化。
+pub fn retry_unsaved() {
+    let Some(store) = store() else { return };
+    if store.is_writer_dead() {
+        return;
+    }
+    let due: Vec<(String, ObjKind, ObjData, u64, Arc<AtomicU64>)> = OBJS.with(|o| {
+        o.borrow()
+            .iter_entries()
+            .filter(|(_, e)| e.dirty_since.is_none() && e.acked.load(Ordering::Acquire) < e.version)
+            .map(|(id, e)| (id.clone(), e.kind, e.data.clone(), e.version, e.acked.clone()))
+            .collect()
+    });
+    for (id, kind, data, ver, acked) in due {
+        match data {
+            ObjData::Base(b) => b.borrow().save_meta_with_ack(ver, acked),
+            _ => persist(&store, &id, kind, &data, ver, acked),
+        }
+    }
+}
+
 /// 把停手超过 `SHEET_DEBOUNCE` 的电子表格编码入队；`force` 时不论时间全部入队（退出前用）。
 pub fn flush_dirty(force: bool) {
     let Some(store) = store() else { return };
     if store.is_writer_dead() {
         return;
     }
-    let due: Vec<(String, ObjKind, ObjData, std::time::Instant)> = OBJS.with(|o| {
+    let due: Vec<(String, ObjKind, ObjData, u64, Arc<AtomicU64>, std::time::Instant)> = OBJS.with(|o| {
         let mut o = o.borrow_mut();
         o.iter_mut()
             .filter_map(|(id, e)| {
                 let since = e.dirty_since?;
                 if force || since.elapsed() >= SHEET_DEBOUNCE {
                     set_dirty(&mut e.dirty_since, None);
-                    Some((id.clone(), e.kind, e.data.clone(), since))
+                    Some((id.clone(), e.kind, e.data.clone(), e.version, e.acked.clone(), since))
                 } else {
                     None
                 }
             })
             .collect()
     });
-    for (id, kind, data, since) in due {
+    for (id, kind, data, ver, acked, since) in due {
         if store.is_writer_dead() {
             OBJS.with(|o| {
                 if let Some(e) = o.borrow_mut().get_mut(&id) {
@@ -474,7 +569,7 @@ pub fn flush_dirty(force: bool) {
             });
             continue;
         }
-        persist(&store, &id, kind, &data);
+        persist(&store, &id, kind, &data, ver, acked);
     }
 }
 
@@ -511,8 +606,7 @@ pub fn duplicate(id: &str) -> Option<String> {
         ObjData::Base(b) => {
             let new_id = crate::store::new_uuid();
             let copy = b.borrow().duplicate(&new_id);
-            copy.save_all();
-            insert(&new_id, ObjKind::Base, ObjData::Base(Rc::new(RefCell::new(copy))));
+            insert_base(&new_id, copy);
             return Some(new_id);
         }
     };
@@ -549,16 +643,25 @@ pub fn sheet_values(s: &Sheet, max_rows: i32, max_cols: i32) -> Vec<Vec<String>>
 pub fn to_markdown(kind: &str, id: &str) -> String {
     match get(id) {
         Some(ObjData::Sheet(s)) => {
+            let (used_r, used_c, sheet_cnt) = {
+                let m = s.borrow();
+                let sc = m.get_worksheets_properties().len();
+                let dim = m.get_model().workbook.worksheet(0).map(|ws| ws.dimension()).map(|d| (d.max_row, d.max_column)).unwrap_or((0, 0));
+                (dim.0, dim.1, sc)
+            };
             let vals = sheet_values(&s, 200, 26);
             if vals.is_empty() {
                 return "（空表格）\n".into();
             }
             let mut out = String::new();
             for (i, row) in vals.iter().enumerate() {
-                out.push_str(&format!("| {} |\n", row.iter().map(|c| c.replace('|', "\\|")).collect::<Vec<_>>().join(" | ")));
+                out.push_str(&format!("| {} |\n", row.iter().map(|c| c.replace('|', "\\|").replace('\n', "<br>")).collect::<Vec<_>>().join(" | ")));
                 if i == 0 {
                     out.push_str(&format!("|{}\n", " --- |".repeat(row.len())));
                 }
+            }
+            if used_r > 200 || used_c > 26 || sheet_cnt > 1 {
+                out.push_str(&format!("\n> 注：电子表格共 {used_r} 行 × {used_c} 列（{sheet_cnt} 个工作表），此处展示首个工作表前 200 行 × 26 列。\n"));
             }
             out
         }
@@ -584,6 +687,12 @@ pub fn to_html(_kind: &str, id: &str) -> String {
             format!("<div class=\"board\">{}</div>", crate::canvas::svg::to_svg(&scene))
         }
         Some(ObjData::Sheet(s)) => {
+            let (used_r, used_c, sheet_cnt) = {
+                let m = s.borrow();
+                let sc = m.get_worksheets_properties().len();
+                let dim = m.get_model().workbook.worksheet(0).map(|ws| ws.dimension()).map(|d| (d.max_row, d.max_column)).unwrap_or((0, 0));
+                (dim.0, dim.1, sc)
+            };
             let vals = sheet_values(&s, 500, 26);
             let mut out = String::from("<table border=\"1\" style=\"border-collapse:collapse\">");
             for row in vals {
@@ -594,6 +703,11 @@ pub fn to_html(_kind: &str, id: &str) -> String {
                 out.push_str("</tr>");
             }
             out.push_str("</table>");
+            if used_r > 500 || used_c > 26 || sheet_cnt > 1 {
+                out.push_str(&format!(
+                    "<p class=\"export-note\" style=\"color:#646a73;font-size:12px\">注：电子表格共 {used_r} 行 × {used_c} 列（{sheet_cnt} 个工作表），此处展示首个工作表前 500 行 × 26 列。</p>"
+                ));
+            }
             out
         }
         Some(ObjData::Base(b)) => crate::base::io::to_html(&b.borrow()),
@@ -602,26 +716,39 @@ pub fn to_html(_kind: &str, id: &str) -> String {
     }
 }
 
-/// 资源回收：删除未被任何文档（含回收站）、用户模板、同步块引用，且超过 7 天未修改的对象。
+/// 资源回收：先清理超过 7 天未被文档/模板引用的孤立同步块，再从文档（含回收站）、用户模板、剩余同步块出发，
+/// 递归追踪电子表格跨表引用 `xrefs`，删除不可达且超过 7 天未修改的对象。任意可达表格扩展数据损坏时跳过本轮删除。
 pub fn gc(store: &Store) -> usize {
     if has_dirty() {
         eprintln!("对象回收跳过：仍有未入队的电子表格修改");
         return 0;
     }
-    let refs = match store.reference_texts() {
-        Ok(t) => crate::store::collect_ids(&t),
+    let _ = store.gc_sync_blocks();
+    let (texts, ids, sheets) = match store.gc_snapshot() {
+        Ok(s) => s,
         Err(e) => {
-            eprintln!("资源回收跳过：读取引用失败（{e}）");
+            eprintln!("资源回收跳过：读取快照失败（{e}）");
             return 0;
         }
     };
-    let ids = match store.object_ids_reader() {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("资源回收跳过：读取对象列表失败（{e}）");
-            return 0;
+    let mut refs = crate::store::collect_ids(&texts);
+    let mut queue: std::collections::VecDeque<String> = refs.iter().cloned().collect();
+    while let Some(id) = queue.pop_front() {
+        if let Some(bytes) = sheets.get(&id) {
+            let xrefs = match extract_sheet_xrefs(bytes) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("资源回收跳过：解析表格 {id} 跨表引用失败（{e}）");
+                    return 0;
+                }
+            };
+            for target in xrefs {
+                if refs.insert(target.clone()) {
+                    queue.push_back(target);
+                }
+            }
         }
-    };
+    }
     let week = 7 * 24 * 3600 * 1000;
     let now = crate::store::now_ms();
     let mut n = 0;
@@ -699,6 +826,84 @@ mod tests {
         assert!(s.load_object(&old_unref).unwrap().is_none(), "超过 7 天且无引用：回收");
         assert!(s.load_object(&old_ref).unwrap().is_some(), "回收站文档引用的不能回收");
         assert!(s.load_object(&fresh).unwrap().is_some(), "不足 7 天的不能回收");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gc_traces_transitive_and_cyclic_sheet_xrefs_and_aborts_on_corrupt_ext() {
+        let (s, dir) = temp_store("gc-xrefs");
+        let make_sheet = |targets: &[&str]| -> Vec<u8> {
+            let xrefs: Vec<serde_json::Value> = targets.iter().map(|t| serde_json::json!({"r": 1, "c": 1, "obj": t, "range": ""})).collect();
+            let ext = serde_json::json!({"sheets": {"0": {"xrefs": xrefs}}}).to_string();
+            let mut out = Vec::new();
+            out.extend_from_slice(EXT_MAGIC);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(ext.as_bytes());
+            out
+        };
+        let a = crate::store::new_uuid();
+        let b = crate::store::new_uuid();
+        let c = crate::store::new_uuid();
+        let orphan = crate::store::new_uuid();
+        // A ← B ← C 且 A ↔ B（环），文档仅直接引用 C
+        s.save_object(&a, "sheet", Ok(make_sheet(&[&b])));
+        s.save_object(&b, "sheet", Ok(make_sheet(&[&a])));
+        s.save_object(&c, "sheet", Ok(make_sheet(&[&b])));
+        s.save_object(&orphan, "sheet", Ok(make_sheet(&[])));
+        s.flush();
+        let old = crate::store::now_ms() - 30 * 24 * 3600 * 1000;
+        let ids = (a.clone(), b.clone(), c.clone(), orphan.clone());
+        s.write_sync(move |conn| {
+            conn.execute("UPDATE objects SET updated = ?1 WHERE id IN (?2, ?3, ?4, ?5)", rusqlite::params![old, ids.0, ids.1, ids.2, ids.3]).map(|_| ())
+        });
+        s.create(None, &crate::model::DocContent::new_empty(&format!("仅引用 {c}")));
+        assert_eq!(gc(&s), 1);
+        s.flush();
+        assert!(s.load_object(&a).unwrap().is_some(), "被间接引用的 A 不应被删");
+        assert!(s.load_object(&b).unwrap().is_some(), "被间接引用的 B 不应被删");
+        assert!(s.load_object(&c).unwrap().is_some());
+        assert!(s.load_object(&orphan).unwrap().is_none(), "孤立表应被回收");
+
+        // 可达表格 ext JSON 损坏时必须跳过本轮回收
+        let bad_orphan = crate::store::new_uuid();
+        s.save_object(&bad_orphan, "board", Ok(b"{}".to_vec()));
+        let mut corrupt = EXT_MAGIC.to_vec();
+        corrupt.extend_from_slice(&0u32.to_le_bytes());
+        corrupt.extend_from_slice(b"{bad json");
+        s.save_object(&c, "sheet", Ok(corrupt));
+        s.flush();
+        let bo = bad_orphan.clone();
+        s.write_sync(move |conn| conn.execute("UPDATE objects SET updated = ?1 WHERE id = ?2", rusqlite::params![old, bo]).map(|_| ()));
+        assert_eq!(gc(&s), 0, "可达表格扩展数据损坏时应跳过删除");
+        assert!(s.load_object(&bad_orphan).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsaved_object_is_detected_and_blocks_all_saved() {
+        let (s, dir) = temp_store("unsaved-ack");
+        let id = crate::store::new_uuid();
+        let acked = Arc::new(AtomicU64::new(0));
+        let mut bad_bytes: Option<Result<Vec<u8>, String>> = Some(Err("模拟编码失败".to_string()));
+        s.save_object_with_ack(&id, "board", move || bad_bytes.take().unwrap_or_else(|| Err("err".into())), {
+            let a = acked.clone();
+            move || {
+                a.fetch_max(2, Ordering::Release);
+            }
+        });
+        assert!(s.flush());
+        assert_eq!(acked.load(Ordering::Acquire), 0, "写入失败不应推进 acked");
+        let a2 = acked.clone();
+        s.save_object_with_ack(
+            &id,
+            "board",
+            || Ok(b"{}".to_vec()),
+            move || {
+                a2.fetch_max(2, Ordering::Release);
+            },
+        );
+        assert!(s.flush());
+        assert_eq!(acked.load(Ordering::Acquire), 2, "重试成功后应推进 acked");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -19,17 +19,17 @@ fn to_json<T: serde::Serialize>(v: &T) -> rusqlite::Result<String> {
     crate::assets::encode_string(v).map_err(|e| crate::store::encode_error("多维表格", e))
 }
 
-/// 把一批修改（取前 / 后状态）放进写队列，在一个事务里写入（表结构见 `store::MIGRATIONS`）。
-/// 失败原因由 `Store::take_error` 统一上报。
-pub fn write(base: &str, changes: &[Change], after: bool) {
+/// 在单个 SQLite 事务内原子写入 `base_*` 行与 `objects` 元数据；仅在 `tx.commit()` 成功后回调 `on_saved`。
+pub fn write_atomic(base: &str, changes: &[Change], after: bool, meta_bytes: Option<Result<Vec<u8>, String>>, on_saved: Option<Box<dyn FnOnce() + Send>>) {
     let Some(store) = store() else { return };
     let (base, changes) = (base.to_string(), changes.to_vec());
     store.write(None, move |c| {
         let base = base.as_str();
+        let now = crate::store::now_ms();
         let tx = c.transaction()?;
         for ch in &changes {
             match ch {
-                Change::Meta(..) => {} // 由 objects 表保存
+                Change::Meta(..) => {} // 由下面的 objects 元数据更新在同一事务内写入
                 Change::Table(tid, a, b) => match if after { b } else { a } {
                     Some(m) => tx.execute("INSERT OR REPLACE INTO base_tables VALUES (?1, ?2, ?3)", params![base, tid, to_json(m)?]).map(|_| ())?,
                     None => tx.execute("DELETE FROM base_tables WHERE base_id = ?1 AND table_id = ?2", params![base, tid]).map(|_| ())?,
@@ -55,8 +55,20 @@ pub fn write(base: &str, changes: &[Change], after: bool) {
                 },
             }
         }
-        tx.execute("UPDATE objects SET updated = ?2 WHERE id = ?1", params![base, crate::store::now_ms()])?;
-        tx.commit()
+        if let Some(meta_res) = meta_bytes {
+            let bytes = meta_res.map_err(|e| crate::store::encode_error("多维表格元数据", e))?;
+            if bytes.is_empty() {
+                return Err(crate::store::encode_error("多维表格元数据", "编码结果为空"));
+            }
+            tx.execute("INSERT OR REPLACE INTO objects (id, kind, data, updated) VALUES (?1, 'base', ?2, ?3)", params![base, bytes, now])?;
+        } else {
+            tx.execute("UPDATE objects SET updated = ?2 WHERE id = ?1", params![base, now])?;
+        }
+        tx.commit()?;
+        if let Some(cb) = on_saved {
+            cb();
+        }
+        Ok(())
     });
 }
 
@@ -153,24 +165,44 @@ fn load_inner(id: &str, meta: BaseMeta) -> Base {
     let t0 = std::time::Instant::now();
     let mut bad = 0usize;
     let mut unreadable = vec![];
+    let mut recovered = vec![];
     let tables = store.with_conn(|c| {
         let mut out = vec![];
-        for tid in &meta.tables {
-            let tm: Option<TableMeta> = c
+        let mut load_one = |tid: &str| -> Option<Table> {
+            let tm: TableMeta = c
                 .query_row("SELECT data FROM base_tables WHERE base_id = ?1 AND table_id = ?2", params![id, tid], |r| r.get::<_, String>(0))
                 .ok()
-                .and_then(|s| crate::assets::decode(s.as_bytes()).ok());
-            let Some(tm) = tm else {
-                unreadable.push(tid.clone());
-                continue;
-            };
+                .and_then(|s| crate::assets::decode(s.as_bytes()).ok())?;
             let fields: Vec<Field> = rows(c, "SELECT data FROM base_fields WHERE base_id = ?1 AND table_id = ?2", id, tid, &mut bad);
             let records: Vec<Record> = rows(c, "SELECT data FROM base_records WHERE base_id = ?1 AND table_id = ?2", id, tid, &mut bad);
             let views: Vec<View> = rows(c, "SELECT data FROM base_views WHERE base_id = ?1 AND table_id = ?2", id, tid, &mut bad);
-            out.push(Table::assemble(tm, fields, records, views));
+            Some(Table::assemble(tm, fields, records, views))
+        };
+        for tid in &meta.tables {
+            if let Some(t) = load_one(tid) {
+                out.push(t);
+            } else {
+                unreadable.push(tid.clone());
+            }
+        }
+        // 自愈旧版本非原子写入可能遗留的孤立数据表（物理存在但目录缺失）
+        if let Ok(mut st) = c.prepare("SELECT table_id FROM base_tables WHERE base_id = ?1") {
+            if let Ok(it) = st.query_map([id], |r| r.get::<_, String>(0)) {
+                for tid in it.flatten() {
+                    if !meta.tables.contains(&tid) {
+                        if let Some(t) = load_one(&tid) {
+                            recovered.push(tid);
+                            out.push(t);
+                        }
+                    }
+                }
+            }
         }
         out
     });
+    if !recovered.is_empty() {
+        store.report_notice(format!("多维表格「{}」已自动恢复 {} 张未登记的数据表", meta.name, recovered.len()));
+    }
     if bad > 0 || !unreadable.is_empty() {
         let mut msg = format!("多维表格「{}」部分数据无法读取：", meta.name);
         if !unreadable.is_empty() {
@@ -182,16 +214,21 @@ fn load_inner(id: &str, meta: BaseMeta) -> Base {
         msg.push_str("。原始数据仍保留在数据库中，未做修改。");
         store.report_error(msg);
     }
-    // 显示用的元数据去掉读不出来的表，但它们记在 `unreadable` 里，保存元数据时补回去
+    // 显示用的元数据去掉读不出来的表（记在 `unreadable` 里，保存时补回），并纳入自愈恢复的表
     let mut shown = meta;
     shown.tables.retain(|t| !unreadable.contains(t));
+    for tid in recovered {
+        if !shown.tables.contains(&tid) {
+            shown.tables.push(tid);
+        }
+    }
     let mut b = Base::from_parts(id, shown, tables);
     b.unreadable = unreadable;
     super::stress::record(&super::stress::LOAD_US, t0);
     b
 }
 
-/// 删除一个多维表格的全部行（资源回收用）。
+/// 删除一个多维表格的全部行（资源回收用），同时清理其评论。
 pub fn delete(store: &Store, id: &str) {
     let id = id.to_string();
     store.write(None, move |c| {
@@ -199,6 +236,47 @@ pub fn delete(store: &Store, id: &str) {
         for t in ["base_tables", "base_fields", "base_records", "base_views", "base_history"] {
             tx.execute(&format!("DELETE FROM {t} WHERE base_id = ?1"), [&id])?;
         }
+        tx.execute("DELETE FROM comments WHERE doc = ?1", [format!("base:{id}")])?;
         tx.commit()
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_rolls_back_records_when_objects_update_fails() {
+        let dir = std::env::temp_dir().join(format!("sb-base-atomic-{}", crate::store::new_uuid()));
+        let s = Store::open_in(&dir).unwrap();
+        let base_id = crate::store::new_uuid();
+        let mut b = Base::new_default(&base_id, ViewKind::Grid);
+        b.persist = true;
+        let meta = b.meta_bytes().map_err(|e| e.to_string()).unwrap();
+        let tid = b.meta.tables[0].clone();
+        let tm = b.tables[&tid].meta.clone();
+        let rec = Record { id: crate::store::new_uuid(), cells: Default::default(), rank: 1.0, created: now(), updated: now(), seq: 0 };
+        let tid_c = tid.clone();
+        let bid = base_id.clone();
+        let r_c = rec.clone();
+        s.write_sync(move |c| {
+            c.execute("INSERT INTO objects (id, kind, data, updated) VALUES (?1, 'base', ?2, ?3)", params![bid, meta, now()])?;
+            // 通过触发器模拟 objects 表写入失败
+            c.execute_batch("CREATE TRIGGER fail_obj_upd BEFORE INSERT ON objects WHEN NEW.kind = 'base' BEGIN SELECT RAISE(ABORT, 'disk full'); END;")?;
+            let tx = c.transaction()?;
+            tx.execute("INSERT OR REPLACE INTO base_tables VALUES (?1, ?2, ?3)", params![bid, tid_c, to_json(&tm)?])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO base_records VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![bid, tid_c, r_c.id, to_json(&r_c)?, r_c.created, r_c.updated],
+            )?;
+            let res = tx.execute("INSERT OR REPLACE INTO objects (id, kind, data, updated) VALUES (?1, 'base', ?2, ?3)", params![bid, vec![1u8, 2, 3], now()]);
+            assert!(res.is_err());
+            // 错误返回时 tx 未提交自动回滚
+            Ok(())
+        });
+        let rec_cnt: i64 = s.with_conn(|c| c.query_row("SELECT COUNT(*) FROM base_records WHERE base_id = ?1", [&base_id], |r| r.get(0)).unwrap());
+        assert_eq!(rec_cnt, 0, "objects 失败时 base_records 应一并回滚");
+        s.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

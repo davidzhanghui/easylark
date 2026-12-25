@@ -669,9 +669,25 @@ impl BaseEditor {
 
     pub(super) fn commit_merge(&mut self, merge: Option<&str>, cx: &mut Context<Self>) {
         self.bm().commit_merge(merge);
-        crate::objects::touch(&self.obj_id);
         self.after_commit(cx);
         cx.notify();
+    }
+
+    pub(super) fn commit_merge_ex(&mut self, merge: Option<&str>, run_auto: bool, cx: &mut Context<Self>) {
+        self.bm().commit_merge_ex(merge, run_auto);
+        if run_auto {
+            self.after_commit(cx);
+        }
+        cx.notify();
+    }
+
+    fn reset_form_state(&mut self) {
+        self.form_done = false;
+        self.form_vals.clear();
+        self.scratch.remove("form_init");
+        self.scratch.remove("form_err");
+        self.scratch.remove("form_last");
+        self.inputs.retain(|k, _| !k.starts_with("form:"));
     }
 
     /// 视图配置改动是否立即保存（关掉后约定：先临时生效，点「保存」才写入）。
@@ -763,7 +779,6 @@ impl BaseEditor {
         let ok = self.bm().undo();
         self.inputs.retain(|k, _| !k.starts_with("d:"));
         if ok {
-            crate::objects::touch(&self.obj_id);
             self.fix_current();
         }
         cx.notify();
@@ -773,7 +788,6 @@ impl BaseEditor {
         let ok = self.bm().redo();
         self.inputs.retain(|k, _| !k.starts_with("d:"));
         if ok {
-            crate::objects::touch(&self.obj_id);
             self.fix_current();
         }
         cx.notify();
@@ -852,7 +866,7 @@ impl BaseEditor {
         self.vid = vid.to_string();
         self.sel = None;
         self.scroll = (0., 0.);
-        self.form_done = false;
+        self.reset_form_state();
         let tid = self.tid.clone();
         let meta = self.b().table(&tid).map(|t| t.meta.clone());
         if let Some(mut m) = meta {
@@ -881,6 +895,7 @@ impl BaseEditor {
         self.vid = vid;
         self.sel = None;
         self.scroll = (0., 0.);
+        self.reset_form_state();
         let mut m = self.b().meta.clone();
         if m.active != tid {
             m.active = tid.to_string();
@@ -1165,14 +1180,18 @@ impl BaseEditor {
                 }
             }
             "d" => {
-                // 记录详情里的文本类字段：边输入边保存（连续输入合并为一步撤销）
+                // 记录详情里的文本类字段：边输入边保存（连续输入合并为一步撤销）；输入期间延后自动化，失焦/回车再执行
                 if changed {
                     if let (Some(rid), Some(f)) = (self.detail.clone(), self.field(rest)) {
                         let v = super::io::text_to_value(&mut f.clone(), &text).unwrap_or(Value::Null);
                         let v = if matches!(f.kind, FieldType::Text | FieldType::Url | FieldType::Phone | FieldType::Email) { Value::from(text.clone()) } else { v };
-                        self.set_cell(&rid, rest, v, true, cx);
+                        let tid = self.tid.clone();
+                        self.bm().set_cell(&tid, &rid, rest, v);
+                        let mkey = format!("cell:{rid}:{rest}");
+                        self.commit_merge_ex(Some(mkey.as_str()), false, cx);
                     }
                 } else if submit || cancel {
+                    self.commit_merge_ex(None, true, cx);
                     window.focus(&self.focus);
                 }
             }
@@ -1496,8 +1515,17 @@ impl BaseEditor {
     pub fn import_path(&mut self, p: &std::path::Path, append: bool, cx: &mut Context<Self>) {
         let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
         let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or("导入的数据".into());
+        let mut truncated = vec![];
         let sheets: Vec<(String, Vec<Vec<String>>)> = if ext == "xlsx" {
-            let s = super::io::read_xlsx_sheets(&p.to_string_lossy());
+            let imp = match super::io::read_xlsx_sheets(&p.to_string_lossy()) {
+                Ok(imp) => imp,
+                Err(e) => {
+                    self.show_toast(&format!("无法读取 XLSX 文件：{e}"), cx);
+                    return;
+                }
+            };
+            truncated = imp.truncated;
+            let s = imp.sheets;
             if s.len() == 1 {
                 vec![(name.clone(), s.into_iter().next().map(|x| x.1).unwrap_or_default())]
             } else {
@@ -1517,6 +1545,7 @@ impl BaseEditor {
             self.show_toast("文件里没有可导入的数据", cx);
             return;
         }
+        let trunc_note = if truncated.is_empty() { String::new() } else { format!("（超出上限已截断：{}）", truncated.join("；")) };
         if append {
             let tid = self.tid.clone();
             let mut n = 0;
@@ -1524,7 +1553,7 @@ impl BaseEditor {
                 n += super::io::append_rows(&mut self.bm(), &tid, rows);
             }
             self.commit(cx);
-            self.show_toast(&format!("已追加 {n} 条记录，列名对不上的已新建字段"), cx);
+            self.show_toast(&format!("已追加 {n} 条记录，列名对不上的已新建字段{trunc_note}"), cx);
             return;
         }
         let mut last = None;
@@ -1537,7 +1566,7 @@ impl BaseEditor {
         self.commit(cx);
         if let Some(tid) = last {
             self.switch_table(&tid, cx);
-            self.show_toast(&format!("已导入 {count} 张数据表、{total} 条记录，字段类型已自动识别"), cx);
+            self.show_toast(&format!("已导入 {count} 张数据表、{total} 条记录，字段类型已自动识别{trunc_note}"), cx);
         }
     }
 

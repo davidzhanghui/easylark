@@ -12,7 +12,7 @@ use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSBackingStoreType, NSBitmapImageFileType, NSBitmapImageRep, NSImage, NSWindow, NSWindowStyleMask};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSObjectProtocol;
-use objc2_foundation::{NSData, NSDictionary, NSError, NSNumber, NSObjectNSKeyValueCoding, NSString, NSURLRequest, NSURL};
+use objc2_foundation::{NSData, NSDictionary, NSError, NSNumber, NSObjectNSKeyValueCoding, NSString, NSURL};
 use objc2_web_kit::{WKNavigationDelegate, WKSnapshotConfiguration, WKWebView, WKWebViewConfiguration};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -22,16 +22,14 @@ use std::time::{Duration, Instant};
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
     static BUSY: Cell<bool> = const { Cell::new(false) };
-    /// 导航守卫（WKWebView 对 delegate 是弱引用，必须自己持有）。0 = 只允许本地，1 = 允许联网（抓网页封面用）
-    static GUARDS: [Retained<NavGuard>; 2] = [NavGuard::new(false), NavGuard::new(true)];
+    /// 导航守卫（WKWebView 对 delegate 是弱引用，必须自己持有）。只允许本地导航。
+    static GUARD: Retained<NavGuard> = NavGuard::new(false);
 }
 
 struct Host {
     _window: Retained<NSWindow>,
     view: Retained<WKWebView>,
     js_view: Retained<WKWebView>,
-    /// 抓取外部网页用的独立 WebView：允许顶层导航，与渲染公式 / HTML 块的视图不共享任何状态
-    fetch_view: Retained<WKWebView>,
 }
 
 // ───────────── 导航守卫 ─────────────
@@ -68,12 +66,7 @@ objc2::define_class!(
             let url = unsafe { action.request() }.URL();
             let scheme = url.as_ref().and_then(|u| u.scheme()).map(|s| s.to_string().to_lowercase()).unwrap_or_default();
             let decision = if self.ivars().allow_remote {
-                let u = url.as_ref().and_then(|x| x.absoluteString()).map(|s| s.to_string()).unwrap_or_default();
-                if is_safe_remote_nav(&scheme, &u) {
-                    P::Allow
-                } else {
-                    P::Cancel
-                }
+                P::Cancel
             } else if nav_allowed_locally(&scheme) {
                 P::Allow
             } else {
@@ -102,6 +95,7 @@ fn nav_allowed_locally(scheme: &str) -> bool {
 }
 
 /// 离屏抓图视图的非阻塞 URL 校验：禁止 file://、自定义协议、回环与字面内网 IP（仅放行 http/https 公网或初始 about）。
+#[cfg(test)]
 fn is_safe_remote_nav(scheme: &str, url: &str) -> bool {
     if matches!(scheme, "about" | "") {
         return true;
@@ -183,7 +177,8 @@ fn make_view_full(scripts: bool, autoplay: bool, allow_remote: bool) -> Retained
         let view = WKWebView::initWithFrame_configuration(WKWebView::alloc(mtm), frame, &config);
         // 透明背景：公式等截图需要叠加在任意底色上
         view.setValue_forKey(Some(&NSNumber::new_bool(false)), &NSString::from_str("drawsBackground"));
-        GUARDS.with(|g| view.setNavigationDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*g[allow_remote as usize]))));
+        let _ = allow_remote;
+        GUARD.with(|g| view.setNavigationDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&**g))));
         view
     }
 }
@@ -209,14 +204,12 @@ fn with_host<R>(f: impl FnOnce(&Host) -> R) -> R {
             };
             let view = make_view(false);
             let js_view = make_view(true);
-            let fetch_view = make_view_full(true, false, true);
             if let Some(content) = window.contentView() {
                 content.addSubview(&view);
                 content.addSubview(&js_view);
-                content.addSubview(&fetch_view);
             }
             window.orderFrontRegardless();
-            *h = Some(Host { _window: window, view, js_view, fetch_view });
+            *h = Some(Host { _window: window, view, js_view });
         }
         f(h.as_ref().unwrap())
     })
@@ -390,36 +383,18 @@ pub async fn render_elements(
             _ => out.push(None),
         }
     }
+    let _ = std::fs::remove_file(base_dir.join(format!(".render-{}.html", std::process::id())));
     (out, extra)
 }
 
-/// 加载一个网页（允许脚本与网络），截取首屏作为封面。用于网页卡片在没有 og:image 时兜底。
-pub async fn snapshot_url(cx: &AsyncApp, url: &str) -> Option<Snapshot> {
-    let ex = cx.background_executor().clone();
-    let _guard = acquire(&ex).await;
-    let view = with_host(|h| h.fetch_view.clone());
-    set_frame(&view, 1200., 630.);
-    unsafe {
-        let u = NSURL::URLWithString(&NSString::from_str(url))?;
-        view.loadRequest(&NSURLRequest::requestWithURL(&u));
-    }
-    let opts = PageOptions { timeout: Duration::from_secs(10), ..Default::default() };
-    wait_loaded(&view, &ex, &opts).await;
-    sleep(&ex, 1200).await;
-    let snap = snapshot(&view, &ex, 0., 0., 1200., 630.).await;
-    unsafe {
-        view.loadHTMLString_baseURL(&NSString::from_str("<html></html>"), None);
-    }
-    snap
-}
-
-/// 把 HTML 文件导出为 PDF（单页长图式 PDF，保留全部样式）。
-pub async fn html_to_pdf(cx: &AsyncApp, html: &str, base_dir: &Path, out: &Path) -> bool {
+/// 把 HTML 文件导出为 PDF（单页长图式 PDF，保留全部样式；强制注入严格离线无脚本 CSP，不开放整个数据目录）。
+pub async fn html_to_pdf(cx: &AsyncApp, html: &str, base_dir: Option<&Path>, out: &Path) -> bool {
     let ex = cx.background_executor().clone();
     let _guard = acquire(&ex).await;
     let view = view_for(false);
     set_frame(&view, 820., 1000.);
-    load_html(&view, html, Some(base_dir));
+    let safe_html = inject_csp_meta(html, PDF_OFFLINE_CSP_META);
+    load_html(&view, &safe_html, base_dir);
     wait_loaded(&view, &ex, &PageOptions::default()).await;
     let h: f64 = eval(&view, &ex, "Math.ceil(document.documentElement.scrollHeight)").await.and_then(|s| s.parse().ok()).unwrap_or(1000.);
     set_frame(&view, 820., h);
@@ -431,15 +406,19 @@ pub async fn html_to_pdf(cx: &AsyncApp, html: &str, base_dir: &Path, out: &Path)
     });
     unsafe { view.createPDFWithConfiguration_completionHandler(None, &block) };
     let start = Instant::now();
-    loop {
+    let ok = loop {
         if let Some(v) = result.borrow_mut().take() {
-            return v.is_some_and(|bytes| std::fs::write(out, bytes).is_ok());
+            break v.is_some_and(|bytes| std::fs::write(out, bytes).is_ok());
         }
         if start.elapsed() > Duration::from_secs(15) {
-            return false;
+            break false;
         }
         sleep(&ex, 20).await;
+    };
+    if let Some(dir) = base_dir {
+        let _ = std::fs::remove_file(dir.join(format!(".render-{}.html", std::process::id())));
     }
+    ok
 }
 
 /// 渲染结果的磁盘缓存目录。
@@ -477,7 +456,7 @@ pub enum LiveSrc {
     /// 手写源码（套沙箱外壳）
     Source { page: String, scripts: bool },
     /// 上传的整页 HTML 文件；network=false 时注入 CSP 禁止外部请求
-    File { path: PathBuf, network: bool },
+    File { path: PathBuf, network: bool, scripts: bool },
     /// 本地 PDF 文件：禁用 JS 并仅授予该单文件读权限
     Pdf { path: PathBuf },
     /// 本地生成的播放页（webm 等）：以文件 URL 加载，允许读取 root 目录（页面与媒体文件的共同上级）
@@ -489,7 +468,7 @@ pub enum LiveSrc {
 impl LiveSrc {
     fn scripts(&self) -> bool {
         match self {
-            LiveSrc::Source { scripts, .. } => *scripts,
+            LiveSrc::Source { scripts, .. } | LiveSrc::File { scripts, .. } => *scripts,
             LiveSrc::Pdf { .. } => false,
             _ => true,
         }
@@ -532,7 +511,7 @@ pub fn show_live(window: &gpui::Window, block_id: u64, src: &LiveSrc, bounds: gp
                 LiveSrc::Source { page, .. } => unsafe {
                     v.loadHTMLString_baseURL(&NSString::from_str(page), None);
                 },
-                LiveSrc::File { path, network } => load_file(&v, path, *network),
+                LiveSrc::File { path, network, scripts } => load_file(&v, path, *network, *scripts),
                 LiveSrc::Pdf { path } => unsafe {
                     let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
                     v.loadFileURL_allowingReadAccessToURL(&url, &url);
@@ -555,37 +534,50 @@ pub fn show_live(window: &gpui::Window, block_id: u64, src: &LiveSrc, bounds: gp
 
 const MAX_HTML_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const OFFLINE_CSP_META: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: file:; style-src 'unsafe-inline'; font-src data:; script-src 'unsafe-inline';\">";
+const OFFLINE_NO_SCRIPT_CSP_META: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data: file:; style-src 'unsafe-inline'; font-src data:; script-src 'none';\">";
+const PDF_OFFLINE_CSP_META: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:; script-src 'none'; frame-src 'none';\">";
 
-/// 将离线 CSP `<meta>` 注入 HTML 头部（紧跟可选 BOM / 空白与 `<!doctype ...>` 之后）。
-/// 不依赖 `<head>` 字符串查找，既防止 `<!-- <head> -->` 注释绕过，也避免 Unicode 大小写长度变化导致的切片 Panic。
-pub(crate) fn inject_csp(html: &str) -> String {
+fn inject_csp_meta(html: &str, meta: &str) -> String {
     let trimmed = html.strip_prefix('\u{feff}').unwrap_or(html);
     let ws = trimmed.len() - trimmed.trim_start().len();
     let rest = &trimmed[ws..];
     if rest.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("<!doctype")) {
         if let Some(gt) = rest.find('>') {
             let split = (html.len() - trimmed.len()) + ws + gt + 1;
-            return format!("{}{OFFLINE_CSP_META}{}", &html[..split], &html[split..]);
+            return format!("{}{meta}{}", &html[..split], &html[split..]);
         }
     }
-    format!("{OFFLINE_CSP_META}{html}")
+    format!("{meta}{html}")
 }
 
-/// 加载上传的 HTML 文件。联网：以文件 URL 加载（相对路径资源可读）；不联网：读入内容并注入 CSP。
-fn load_file(view: &WKWebView, path: &Path, network: bool) {
+/// 将离线 CSP `<meta>` 注入 HTML 头部（紧跟可选 BOM / 空白与 `<!doctype ...>` 之后）。
+/// 不依赖 `<head>` 字符串查找，既防止 `<!-- <head> -->` 注释绕过，也避免 Unicode 大小写长度变化导致的切片 Panic。
+#[cfg(test)]
+pub(crate) fn inject_csp(html: &str) -> String {
+    inject_csp_meta(html, OFFLINE_CSP_META)
+}
+
+/// 加载本地 HTML 文件。仅当同时满足全局允许联网、块级允许联网且文件位于 `assets/` 的独立子目录时才以目录读权限加载；
+/// 其余情况一律读入内容并按 `scripts` 注入对应离线 CSP。
+fn load_file(view: &WKWebView, path: &Path, network: bool, scripts: bool) {
     let dir = path.parent().unwrap_or(Path::new("/"));
+    let assets_canon = crate::store::data_dir().join("assets").canonicalize().ok();
+    let in_subdir =
+        assets_canon.as_ref().is_some_and(|a| path.canonicalize().ok().and_then(|c| c.parent().map(|p| p != a.as_path() && p.starts_with(a))).unwrap_or(false));
+    let effective_net = network && crate::settings::network() && in_subdir && crate::assets::is_safe_html_asset(path);
     unsafe {
-        if network {
+        if effective_net {
             let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
             let dir_url = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
             view.loadFileURL_allowingReadAccessToURL(&url, &dir_url);
         } else {
             let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            let meta = if scripts { OFFLINE_CSP_META } else { OFFLINE_NO_SCRIPT_CSP_META };
             let html = if len > MAX_HTML_FILE_BYTES {
                 "<p>文件过大，已取消预览</p>".to_string()
             } else {
                 let raw = std::fs::read(path).unwrap_or_default();
-                inject_csp(&String::from_utf8_lossy(&raw))
+                inject_csp_meta(&String::from_utf8_lossy(&raw), meta)
             };
             let base = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true);
             view.loadHTMLString_baseURL(&NSString::from_str(&html), Some(&base));
@@ -747,9 +739,16 @@ pub fn request_html(source: &str, scripts: bool, dark: bool, width: f32, cx: &mu
 }
 
 /// 上传 HTML 文件的快照（整页首屏，最高 max_h）：已缓存直接返回，否则排队渲染。
-pub fn request_file(path: &Path, network: bool, width: f32, max_h: f32, cx: &mut gpui::App) -> SnapState {
+pub fn request_file(path: &Path, network: bool, scripts: bool, width: f32, max_h: f32, cx: &mut gpui::App) -> SnapState {
+    let effective_net = network && crate::settings::network();
     let stamp = std::fs::metadata(path).ok().map(|m| format!("{}-{:?}", m.len(), m.modified().ok())).unwrap_or_default();
-    let key = hash_key(&[&path.to_string_lossy(), &stamp, if network { "net" } else { "nonet" }, &format!("{width:.0}x{max_h:.0}")]);
+    let key = hash_key(&[
+        &path.to_string_lossy(),
+        &stamp,
+        if effective_net { "net" } else { "nonet" },
+        if scripts { "js" } else { "nojs" },
+        &format!("{width:.0}x{max_h:.0}"),
+    ]);
     if let Some(s) = SNAPS.with(|m| m.borrow().get(&key).cloned()) {
         return s;
     }
@@ -766,7 +765,7 @@ pub fn request_file(path: &Path, network: bool, width: f32, max_h: f32, cx: &mut
     SNAPS.with(|m| m.borrow_mut().insert(key.clone(), SnapState::Pending));
     let path = path.to_path_buf();
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let st = match render_file(cx, &path, network, width as f64, max_h as f64).await {
+        let st = match render_file(cx, &path, effective_net, scripts, width as f64, max_h as f64).await {
             Some(snap) if std::fs::write(&png, &snap.png).is_ok() => {
                 std::fs::write(&meta, serde_json::to_string(&(snap.width as f32, snap.height as f32)).unwrap_or_default()).ok();
                 SnapState::Ready { path: png, width: snap.width as f32, height: snap.height as f32 }
@@ -780,13 +779,13 @@ pub fn request_file(path: &Path, network: bool, width: f32, max_h: f32, cx: &mut
     SnapState::Pending
 }
 
-async fn render_file(cx: &AsyncApp, path: &Path, network: bool, width: f64, max_h: f64) -> Option<Snapshot> {
+async fn render_file(cx: &AsyncApp, path: &Path, network: bool, scripts: bool, width: f64, max_h: f64) -> Option<Snapshot> {
     let ex = cx.background_executor().clone();
     let _guard = acquire(&ex).await;
-    let view = view_for(true);
+    let view = view_for(scripts);
     set_frame(&view, width, max_h);
-    load_file(&view, path, network);
-    let opts = PageOptions { width, scripts: true, timeout: Duration::from_secs(10), ..Default::default() };
+    load_file(&view, path, network, scripts);
+    let opts = PageOptions { width, scripts, timeout: Duration::from_secs(10), ..Default::default() };
     wait_loaded(&view, &ex, &opts).await;
     // 等字体 / 图片就绪（最多 4 秒），再留一小段时间给入场动画
     let ready = "document.readyState==='complete' && (!document.fonts || document.fonts.status==='loaded') && Array.from(document.images).every(i=>i.complete)";

@@ -44,9 +44,14 @@ pub(super) struct MoveTarget {
 /// `Store::purge` 会递归删掉整棵子树（不管子孙是否在回收站），永久删除的确认弹窗用它说明连带影响。
 pub(super) fn subtree_stats(docs: &[DocMeta], id: &str) -> (usize, usize) {
     let (mut kids, mut alive) = (0, 0);
+    let mut visited = HashSet::new();
+    visited.insert(id.to_string());
     let mut stack = vec![id.to_string()];
     while let Some(cur) = stack.pop() {
         for d in docs.iter().filter(|d| d.parent.as_deref() == Some(cur.as_str())) {
+            if !visited.insert(d.id.clone()) {
+                continue;
+            }
             stack.push(d.id.clone());
             kids += 1;
             if !d.deleted {
@@ -284,5 +289,12 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].parent.as_deref(), Some("b1"));
         assert_eq!(filtered[0].path, "b");
+    }
+
+    #[test]
+    fn subtree_stats_terminates_on_parent_cycle() {
+        let docs = vec![meta("a", Some("b"), false), meta("b", Some("a"), false), meta("c", Some("a"), true)];
+        let (kids, alive) = subtree_stats(&docs, "a");
+        assert_eq!((kids, alive), (2, 1));
     }
 }

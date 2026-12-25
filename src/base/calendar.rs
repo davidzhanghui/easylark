@@ -13,7 +13,6 @@ use gpui::*;
 use serde_json::Value;
 use std::collections::HashMap;
 
-const DAY: i64 = 86_400_000;
 const HOUR_H: f32 = 40.;
 
 fn day_ms(d: NaiveDate) -> i64 {
@@ -116,7 +115,10 @@ impl BaseEditor {
                     let k = this.cal_month.0 * 12 + this.cal_month.1 as i32 - 1 + delta;
                     this.cal_month = (k.div_euclid(12), k.rem_euclid(12) as u32 + 1);
                 } else {
-                    this.cal_day += delta as i64 * if mode == 1 { 7 } else { 1 } * DAY;
+                    let cur = Local.timestamp_millis_opt(this.cal_day).single().map(|x| x.date_naive()).unwrap_or_else(|| Local::now().date_naive());
+                    let step = delta as i64 * if mode == 1 { 7 } else { 1 };
+                    let next = cur + chrono::Duration::days(step);
+                    this.cal_day = day_ms(next);
                 }
                 cx.notify();
             }))
@@ -308,22 +310,22 @@ impl BaseEditor {
         let (y, m) = self.cal_month;
         let first = NaiveDate::from_ymd_opt(y, m, 1).unwrap_or_default();
         let start = first - chrono::Duration::days(first.weekday().num_days_from_monday() as i64);
+        let end_day = start + chrono::Duration::days(42);
         let grid_lo = day_ms(start);
-        let grid_hi = grid_lo + 42 * DAY;
+        let grid_hi = day_ms(end_day);
         // 每天的日程（跨天记录在每一天都有一段），同一记录在各天保持同一行位置
         let mut by_day: HashMap<i64, Vec<(String, bool, bool)>> = HashMap::new();
         let mut sorted: Vec<&(String, i64, i64)> = spans.iter().filter(|s| formula::day_start(s.2) >= grid_lo && formula::day_start(s.1) < grid_hi).collect();
         sorted.sort_by_key(|s| (s.1, -(s.2 - s.1)));
+        let to_date = |ms: i64| Local.timestamp_millis_opt(ms).single().map(|x| x.date_naive());
         for (rid, s, e) in sorted {
-            let (s0, e0) = (formula::day_start(*s), formula::day_start(*e));
-            let mut d = s0.max(grid_lo);
-            while d <= e0 && d < grid_hi {
-                by_day.entry(d).or_default().push((
-                    rid.clone(),
-                    d == s0 || Local.timestamp_millis_opt(d).single().is_some_and(|x| x.weekday().num_days_from_monday() == 0),
-                    d == e0,
-                ));
-                d += DAY;
+            let (Some(sd), Some(ed)) = (to_date(*s), to_date(*e)) else { continue };
+            let mut cur = sd.max(start);
+            let last = ed.min(end_day - chrono::Duration::days(1));
+            while cur <= last {
+                let d_ms = day_ms(cur);
+                by_day.entry(d_ms).or_default().push((rid.clone(), cur == sd || cur.weekday().num_days_from_monday() == 0, cur == ed));
+                cur += chrono::Duration::days(1);
             }
         }
         let today = formula::today();

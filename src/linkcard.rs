@@ -82,27 +82,7 @@ fn start_fetch(url: &str, cx: &mut App) {
         async move { fetch(&url, &assets) }
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let mut card = task.await;
-        // 没有封面图：用离屏 WebView 打开网页截取首屏
-        if let Some(c) = card.as_mut() {
-            if c.image.is_empty() {
-                let is_pub = cx
-                    .background_executor()
-                    .spawn({
-                        let u = url.clone();
-                        async move { is_public_http(&u) }
-                    })
-                    .await;
-                if is_pub {
-                    if let Some(snap) = crate::webview::snapshot_url(cx, &url).await {
-                        let path = crate::store::data_dir().join("assets").join(format!("card-{}.png", crate::webview::hash_key(&[&url])));
-                        if crate::store::write_atomic(&path, &snap.png).is_ok() {
-                            c.image = path.to_string_lossy().to_string();
-                        }
-                    }
-                }
-            }
-        }
+        let card = task.await;
         let state = match &card {
             Some(c) => CardState::Ready(c.clone()),
             None => CardState::Offline,
@@ -152,12 +132,13 @@ fn proxy() -> Option<ureq::Proxy> {
     url.as_deref().and_then(|u| ureq::Proxy::new(u).ok())
 }
 
-/// 大文件下载用的连接（应用更新）：只限制连接与首包超时，不限制总时长；走与网页卡片相同的代理设置。
+/// 大文件下载用的连接（应用更新）：限制连接、响应头与单段读体超时，防止网络半开无限阻塞；走与网页卡片相同的代理设置。
 pub(crate) fn agent_with_timeout(secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
         .proxy(proxy())
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(secs)))
+        .timeout_recv_body(Some(Duration::from_secs(secs)))
         .user_agent(concat!("EasyLark/", env!("CARGO_PKG_VERSION")))
         .build()
         .new_agent()
@@ -223,6 +204,7 @@ pub(crate) fn public_ip(ip: std::net::IpAddr) -> bool {
                 || v.is_documentation()
                 || o[0] == 0
                 || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64/10 运营商 NAT
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF 协议保留段
                 || (o[0] == 198 && (o[1] & 0xfe) == 18) // 198.18/15 基准测试
                 || o[0] >= 224)
         }
@@ -233,6 +215,8 @@ pub(crate) fn public_ip(ip: std::net::IpAddr) -> bool {
             let s = v.segments();
             !(v.is_loopback()
                 || v.is_unspecified()
+                || (s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0) // IPv4-compatible ::/96
+                || s[0] == 0x2002 // 6to4 过渡段
                 || (s[0] & 0xfe00) == 0xfc00
                 || (s[0] & 0xffc0) == 0xfe80
                 || (s[0] & 0xffc0) == 0xfec0
@@ -244,16 +228,37 @@ pub(crate) fn public_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// 只访问公网地址的下载：重定向逐跳检查（不交给 HTTP 库自动跟随，否则会被 302 带到内网）。
+/// 自定义解析器：仅放行全部解析结果均属于公网 IP 的主机，在真正建连前校验以消除 DNS Rebinding TOCTOU 窗口。
+#[derive(Debug)]
+struct PublicOnlyResolver;
+
+impl ureq::unversioned::resolver::Resolver for PublicOnlyResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let addrs = ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout)?;
+        if addrs.is_empty() || addrs.iter().any(|a| !public_ip(a.ip())) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(addrs)
+    }
+}
+
+/// 只访问公网地址的下载：重定向逐跳检查，直连时固定通过 `PublicOnlyResolver` 校验解析后的 IP。
 fn get_public_bytes(url: &str, limit: u64) -> Option<(Vec<u8>, String)> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(proxy())
+    let p = proxy();
+    let cfg = ureq::Agent::config_builder()
+        .proxy(p.clone())
         .timeout_global(Some(Duration::from_secs(8)))
         .max_redirects(0)
         .max_redirects_will_error(false)
         .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15")
-        .build()
-        .new_agent();
+        .build();
+    let agent: ureq::Agent =
+        if p.is_none() { ureq::Agent::with_parts(cfg, ureq::unversioned::transport::DefaultConnector::default(), PublicOnlyResolver) } else { cfg.new_agent() };
     let mut cur = url.to_string();
     for _ in 0..5 {
         if !is_public_http(&cur) {
@@ -384,6 +389,9 @@ mod tests {
             "http://[64:ff9b::127.0.0.1]/",
             "http://[2001:db8::1]/",
             "http://[100::1]/",
+            "http://192.0.0.1/",
+            "http://[::127.0.0.1]/",
+            "http://[2002:7f00:0001::1]/",
             "file:///etc/passwd",
             "ftp://example.com/",
         ] {

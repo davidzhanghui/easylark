@@ -409,11 +409,12 @@ pub fn blocks_to_html(blocks: &[impl std::ops::Deref<Target = Block>]) -> String
             BlockKind::Quote => out.push_str(&format!("<blockquote>{t}</blockquote>")),
             // reveal.js 约定的备注写法；网页 / PDF 导出里不显示
             BlockKind::Notes => out.push_str(&format!("<aside class=\"notes\" style=\"display:none\">{t}</aside>")),
-            BlockKind::Callout { emoji, .. } => {
-                out.push_str(&format!("<blockquote style=\"background:#F0F4FF;border-left:4px solid #3B6CF6;padding:8px 12px\">{emoji} {t}</blockquote>"))
-            }
+            BlockKind::Callout { emoji, .. } => out.push_str(&format!(
+                "<blockquote style=\"background:#F0F4FF;border-left:4px solid #3B6CF6;padding:8px 12px\">{} {t}</blockquote>",
+                html_escape(emoji)
+            )),
             BlockKind::Code { lang, .. } => {
-                out.push_str(&format!("<pre><code class=\"language-{}\">{}</code></pre>", lang.to_lowercase(), code_html(lang, &b.text.text)))
+                out.push_str(&format!("<pre><code class=\"language-{}\">{}</code></pre>", html_escape(&lang.to_lowercase()), code_html(lang, &b.text.text)))
             }
             BlockKind::Divider => out.push_str("<hr>"),
             BlockKind::Image { path, alt, width, crop } => {
@@ -697,8 +698,15 @@ pub fn md_to_blocks(md: &str) -> Vec<Block> {
                 Tag::Link { dest_url, .. } => b.marks.link = Some(dest_url.to_string()),
                 Tag::Image { dest_url, .. } => {
                     b.flush();
-                    b.blocks.push(Block::new(BlockKind::image(dest_url.to_string()), RichText::default()));
-                    in_image = true;
+                    let raw = dest_url.to_string();
+                    let allowed = raw.starts_with("http://")
+                        || raw.starts_with("https://")
+                        || raw.starts_with(crate::assets::REF_PREFIX)
+                        || crate::assets::is_in_assets(std::path::Path::new(&raw));
+                    if allowed {
+                        b.blocks.push(Block::new(BlockKind::image(raw), RichText::default()));
+                        in_image = true;
+                    }
                 }
                 Tag::Table(_) => {
                     b.flush();
@@ -1522,6 +1530,7 @@ fn image_html(src: &str, path: &str, alt: &str, width: Option<f32>, crop: Option
         2 => "right",
         _ => "left",
     };
+    let src = html_escape(src);
     let alt_attr = if alt.is_empty() { String::new() } else { format!(" alt=\"{}\"", html_escape(alt)) };
     let natural = image::image_dimensions(path).ok().map(|(w, h)| (w.max(1) as f32, h.max(1) as f32));
     let disp_w = |cw: f32| match (width, natural) {
@@ -1551,6 +1560,27 @@ fn image_html(src: &str, path: &str, alt: &str, width: Option<f32>, crop: Option
             format!("<p style=\"text-align:{align_css}\"><img src=\"{src}\"{alt_attr}{style}></p>")
         }
     }
+}
+
+/// 将导入的 Markdown 块规范化为带 `Title` 的文档块：
+/// 若首块是唯一 H1 且其余标题级别均 ≥ 2（符合本应用导出规则），则升格为 `Title` 并将其余标题恢复 1 级，避免往返逐次降级；
+/// 普通多 H1 外部 Markdown 则保持原级不降级。
+pub fn promote_md_doc(mut blocks: Vec<Block>, fallback_title: &str) -> Vec<Block> {
+    let has_single_leading_h1 = blocks.first().is_some_and(|b| b.kind == BlockKind::Heading { level: 1 })
+        && blocks.iter().skip(1).all(|b| !matches!(b.kind, BlockKind::Heading { level: 1 }));
+    if has_single_leading_h1 {
+        let mut t = blocks.remove(0);
+        t.kind = BlockKind::Title;
+        for b in &mut blocks {
+            if let BlockKind::Heading { level } = &mut b.kind {
+                *level = level.saturating_sub(1).max(1);
+            }
+        }
+        blocks.insert(0, t);
+    } else if blocks.first().is_none_or(|b| b.kind != BlockKind::Title) {
+        blocks.insert(0, Block::new(BlockKind::Title, RichText::plain(fallback_title)));
+    }
+    blocks
 }
 
 #[cfg(test)]
@@ -1796,5 +1826,41 @@ mod tests {
         assert_eq!(img_src(Path::new("/etc/passwd")), "");
         let bs = html_to_blocks("<img src=\"file:///etc/passwd\">", Path::new("/tmp"));
         assert!(!bs.iter().any(|b| matches!(&b.kind, BlockKind::Image { path, .. } if path == "/etc/passwd")));
+    }
+
+    #[test]
+    fn blocks_to_html_escapes_callout_code_lang_and_image_src() {
+        let callout = Block::new(BlockKind::Callout { emoji: "<img src=x onerror=alert(1)>".into(), color: 0 }, RichText::plain("ok"));
+        let code = Block::new(BlockKind::Code { lang: "js\" onmouseover=\"alert(1)".into(), wrap: false, height: None }, RichText::plain("1"));
+        let img = Block::new(BlockKind::image("x\" onerror=\"alert(1)"), RichText::default());
+        let html = blocks_to_html(&[&callout, &code, &img]);
+        assert!(!html.contains("<img src=x onerror="));
+        assert!(!html.contains("onmouseover=\"alert(1)"));
+        assert!(!html.contains("onerror=\"alert(1)"));
+    }
+
+    #[test]
+    fn promote_md_doc_roundtrip_and_multi_h1_preserved() {
+        let single = md_to_blocks("# 标题\n\n## 小节\n\n### 子节\n\n正文");
+        let p1 = promote_md_doc(single, "fallback");
+        assert!(matches!(p1[0].kind, BlockKind::Title));
+        assert_eq!(p1[0].text.text, "标题");
+        assert!(matches!(p1[1].kind, BlockKind::Heading { level: 1 }));
+        assert!(matches!(p1[2].kind, BlockKind::Heading { level: 2 }));
+
+        // 导回 Markdown 再导入不应继续把标题降级或吞掉
+        let refs: Vec<&Block> = p1.iter().collect();
+        let md = blocks_to_md(&refs);
+        let p2 = promote_md_doc(md_to_blocks(&md), "fallback");
+        assert_eq!(p2[0].text.text, "标题");
+        assert!(matches!(p2[1].kind, BlockKind::Heading { level: 1 }));
+        assert!(matches!(p2[2].kind, BlockKind::Heading { level: 2 }));
+
+        // 多个一级标题的外部 Markdown 保留全部 H1 正文，仅插文档标题
+        let multi = md_to_blocks("# 第一章\n\n# 第二章");
+        let pm = promote_md_doc(multi, "合集");
+        assert_eq!(pm[0].text.text, "合集");
+        assert!(matches!(pm[1].kind, BlockKind::Heading { level: 1 }));
+        assert!(matches!(pm[2].kind, BlockKind::Heading { level: 1 }));
     }
 }

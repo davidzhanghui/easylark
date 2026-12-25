@@ -1089,9 +1089,8 @@ fn sequence(src: &str) -> String {
     // 块栈：true 表示需要输出 end（box 不是时序块）
     let mut blocks: Vec<bool> = vec![];
     for s in body(src) {
-        let lower = s.to_lowercase();
-        let word = lower.split_whitespace().next().unwrap_or("");
-        match word {
+        let word = s.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        match word.as_str() {
             "participant" | "actor" | "boundary" | "control" | "entity" | "database" | "collections" | "queue" => {
                 let (name, alias) = split_alias(cut_mods(s[word.len()..].trim()));
                 let id = alias.clone().unwrap_or_else(|| name.clone());
@@ -1144,22 +1143,23 @@ fn sequence(src: &str) -> String {
             "note" | "rnote" | "hnote" | "ref" => {
                 let (head, text) = split_unquoted(&s, ':').unwrap_or((&s, ""));
                 let head = cut_mods(head).split_whitespace().collect::<Vec<_>>().join(" ").replace(", ", ",").replace(" ,", ",");
-                let hl = head.to_lowercase();
+                let find_ci = |hay: &str, needle: &str| hay.as_bytes().windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+                let ends_ci = |hay: &str, suf: &str| hay.len() >= suf.len() && hay.as_bytes()[hay.len() - suf.len()..].eq_ignore_ascii_case(suf.as_bytes());
                 let who = |rest: &str| {
                     rest.split(',')
                         .map(|x| names.get(x.trim().trim_matches('"')).cloned().unwrap_or_else(|| x.trim().trim_matches('"').to_string()))
                         .collect::<Vec<_>>()
                         .join(",")
                 };
-                let pos = if let Some(r) = hl.find(" over ").map(|i| &head[i + 6..]).or_else(|| hl.strip_suffix(" over").map(|_| "")) {
+                let pos = if let Some(r) = find_ci(&head, " over ").map(|i| &head[i + 6..]).or_else(|| ends_ci(&head, " over").then_some("")) {
                     Some(format!("over {}", who(r)))
-                } else if let Some(i) = hl.find(" left of ") {
+                } else if let Some(i) = find_ci(&head, " left of ") {
                     Some(format!("left of {}", who(&head[i + 9..])))
-                } else if let Some(i) = hl.find(" right of ") {
+                } else if let Some(i) = find_ci(&head, " right of ") {
                     Some(format!("right of {}", who(&head[i + 10..])))
-                } else if hl.ends_with(" left") || hl.ends_with(" right") {
+                } else if ends_ci(&head, " left") || ends_ci(&head, " right") {
                     // 没写对象：挂在最近出现的参与者上
-                    Some(format!("{} {last_p}", if hl.ends_with(" left") { "left of" } else { "right of" }))
+                    Some(format!("{} {last_p}", if ends_ci(&head, " left") { "left of" } else { "right of" }))
                 } else {
                     None
                 };

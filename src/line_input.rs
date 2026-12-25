@@ -87,6 +87,7 @@ impl LineInput {
         self.content = s.to_string().into();
         self.selected = 0..s.len();
         self.reversed = false;
+        self.marked = None;
         cx.notify();
     }
 
@@ -259,7 +260,11 @@ impl LineInput {
     }
 
     fn to_utf16(&self, o: usize) -> usize {
-        self.content[..o.min(self.content.len())].encode_utf16().count()
+        let mut o = o.min(self.content.len());
+        while o > 0 && !self.content.is_char_boundary(o) {
+            o -= 1;
+        }
+        self.content[..o].encode_utf16().count()
     }
     fn from_utf16(&self, o: usize) -> usize {
         let mut u = 0;

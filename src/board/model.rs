@@ -160,13 +160,19 @@ pub struct Grid {
 
 impl Grid {
     pub fn ncols(&self) -> usize {
-        self.xs.len() - 1
+        self.xs.len().saturating_sub(1)
     }
     pub fn nrows(&self) -> usize {
-        self.ys.len() - 1
+        self.ys.len().saturating_sub(1)
     }
     pub fn cell(&self, i: usize) -> Rect {
-        let (r, c) = (i / self.ncols(), i % self.ncols());
+        let nc = self.ncols();
+        let nr = self.nrows();
+        if nc == 0 || nr == 0 {
+            return rect(0., 0., 0., 0.);
+        }
+        let r = (i / nc).min(nr - 1);
+        let c = (i % nc).min(nc - 1);
         rect(self.xs[c], self.ys[r], self.xs[c + 1] - self.xs[c], self.ys[r + 1] - self.ys[r])
     }
     pub fn cell_at(&self, p: Pt) -> Option<usize> {

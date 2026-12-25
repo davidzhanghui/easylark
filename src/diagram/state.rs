@@ -39,7 +39,9 @@ pub fn render(body: &[(usize, String)], theme: &Theme, m: &mut dyn Measure, offs
             continue;
         }
         if s == "}" {
-            stack.pop();
+            if stack.pop().is_none() {
+                return Err(DiagramError::new(line, "多余的 }"));
+            }
             scope_ids.pop();
             continue;
         }
@@ -78,12 +80,12 @@ pub fn render(body: &[(usize, String)], theme: &Theme, m: &mut dyn Measure, offs
                 continue;
             }
             if let Some((t, id)) = rest.split_once(" as ") {
-                let i = state_node(&mut g, &stack, scope_ids.last().unwrap(), id, false);
+                let i = state_node(&mut g, &stack, scope_ids.last().map(String::as_str).unwrap_or("root"), id, false);
                 g.nodes[i].text = clean_text(t);
                 continue;
             }
             if let Some((name, kind)) = rest.split_once("<<") {
-                let i = state_node(&mut g, &stack, scope_ids.last().unwrap(), name, false);
+                let i = state_node(&mut g, &stack, scope_ids.last().map(String::as_str).unwrap_or("root"), name, false);
                 match kind.trim_end_matches(">>").trim() {
                     "fork" | "join" => {
                         g.nodes[i].shape = ShapeKind::Bar;
@@ -99,7 +101,7 @@ pub fn render(body: &[(usize, String)], theme: &Theme, m: &mut dyn Measure, offs
                 }
                 continue;
             }
-            state_node(&mut g, &stack, scope_ids.last().unwrap(), rest, false);
+            state_node(&mut g, &stack, scope_ids.last().map(String::as_str).unwrap_or("root"), rest, false);
             continue;
         }
         if let Some(pos) = s.find("-->") {
@@ -108,7 +110,7 @@ pub fn render(body: &[(usize, String)], theme: &Theme, m: &mut dyn Measure, offs
                 Some((r, l)) => (r, clean_text(l)),
                 None => (&s[pos + 3..], String::new()),
             };
-            let scope = scope_ids.last().unwrap().clone();
+            let scope = scope_ids.last().cloned().unwrap_or_else(|| "root".into());
             let a = state_node(&mut g, &stack, &scope, left, false);
             let b = state_node(&mut g, &stack, &scope, right, true);
             g.edges.push(GEdge { from: a, to: b, label, end: Arrow::Filled, minlen: 1, ..Default::default() });
@@ -116,13 +118,13 @@ pub fn render(body: &[(usize, String)], theme: &Theme, m: &mut dyn Measure, offs
         }
         // S1 : 描述
         if let Some((id, desc)) = s.split_once(':') {
-            let i = state_node(&mut g, &stack, scope_ids.last().unwrap(), id, false);
+            let i = state_node(&mut g, &stack, scope_ids.last().map(String::as_str).unwrap_or("root"), id, false);
             let d = clean_text(desc);
             g.nodes[i].text = if g.nodes[i].text == g.nodes[i].id { format!("{}\n{}", g.nodes[i].id, d) } else { d };
             continue;
         }
         if !s.is_empty() && !s.contains(char::is_whitespace) {
-            state_node(&mut g, &stack, scope_ids.last().unwrap(), s, false);
+            state_node(&mut g, &stack, scope_ids.last().map(String::as_str).unwrap_or("root"), s, false);
             continue;
         }
         return Err(DiagramError::new(line, format!("无法解析：{s}")));

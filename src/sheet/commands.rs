@@ -140,7 +140,28 @@ static COMMANDS: &[(&[&str], Cmd)] = &[
     }),
     (&["clear-all"], |this, head, arg, window, cx| {
         let a = this.sel_area();
-        this.model.borrow_mut().range_clear_all(&a).ok();
+        let (r0, c0, r1, c1) = (a.row, a.column, a.row + a.height - 1, a.column + a.width - 1);
+        let inside = |r: i32, c: i32| r >= r0 && r <= r1 && c >= c0 && c <= c1;
+        let links: Vec<(i32, i32)> =
+            this.model.borrow().get_links(this.sheet).map(|l| l.keys().copied().filter(|&(r, c)| inside(r, c)).collect()).unwrap_or_default();
+        this.batch(|this| {
+            {
+                let mut m = this.model.borrow_mut();
+                m.range_clear_all(&a).ok();
+                for (r, c) in links {
+                    m.delete_cell_link(this.sheet, r, c).ok();
+                }
+            }
+            this.edit_sx(|x| {
+                x.cells.retain(|o| !inside(o.r, o.c));
+                x.dv.retain(|d| !(d.r0 >= r0 && d.r1 <= r1 && d.c0 >= c0 && d.c1 <= c1));
+                x.clip.retain(|k| !(k[0] >= r0 && k[2] <= r1 && k[1] >= c0 && k[3] <= c1));
+            });
+        });
+        this.hover_file = None;
+        if this.side.is_some_and(|s| matches!(s, dialogs::Side::Spark(c) if inside(c.r, c.c))) {
+            this.side = None;
+        }
         this.changed(cx);
         this.sync_formula(cx);
     }),
@@ -257,7 +278,8 @@ static COMMANDS: &[(&[&str], Cmd)] = &[
         let a = this.sel_used();
         let merged = this.merged_at(this.cur).is_some();
         let unmerging = head == "unmerge" || (head == "merge-toggle" && merged);
-        {
+        let mut dropped = false;
+        this.batch(|this| {
             let mut m = this.model.borrow_mut();
             if !unmerging {
                 // 区域内多格有内容时只保留（每个合并块）左上方第一个非空值，其余清空后再合并；
@@ -267,7 +289,6 @@ static COMMANDS: &[(&[&str], Cmd)] = &[
                     "merge-cols" => (a.column..a.column + a.width).map(|c| area(a.sheet, a.row, c, a.row + a.height - 1, c)).collect(),
                     _ => vec![area(a.sheet, a.row, a.column, a.row + a.height - 1, a.column + a.width - 1)],
                 };
-                let mut dropped = false;
                 for p in parts {
                     let filled: Vec<(i32, i32)> = (p.row..p.row + p.height)
                         .flat_map(|r| (p.column..p.column + p.width).map(move |c| (r, c)))
@@ -278,9 +299,6 @@ static COMMANDS: &[(&[&str], Cmd)] = &[
                         dropped = true;
                     }
                 }
-                if dropped {
-                    this.toast = Some("合并后仅保留左上角单元格的内容".into());
-                }
             }
             match head {
                 "merge-rows" => m.merge_cells_across(&a).ok(),
@@ -289,6 +307,9 @@ static COMMANDS: &[(&[&str], Cmd)] = &[
                 _ if head == "merge-toggle" && merged => m.unmerge_cells(&a).ok(),
                 _ => m.merge_cells(&a).ok(),
             };
+        });
+        if dropped {
+            this.toast = Some("合并后仅保留左上角单元格的内容".into());
         }
         this.changed(cx);
     }),
@@ -413,13 +434,46 @@ static COMMANDS: &[(&[&str], Cmd)] = &[
     (&["sheet"], |this, head, arg, window, cx| this.switch_sheet(arg.parse().unwrap_or(0), cx)),
     (&["dup-sheet"], |this, head, arg, window, cx| {
         let s: u32 = arg.parse().unwrap_or(this.sheet);
-        this.model.borrow_mut().duplicate_sheet(s).ok();
-        this.changed(cx);
+        let (before_ids, src_sx): (std::collections::HashSet<u32>, Option<ext::SheetX>) = {
+            let m = this.model.borrow();
+            let ids: std::collections::HashSet<u32> = m.get_worksheets_properties().iter().map(|p| p.sheet_id).collect();
+            let sx = m.get_worksheets_properties().get(s as usize).and_then(|p| {
+                let raw = m.get_ext();
+                if raw.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str::<ext::Ext>(raw).ok().and_then(|e| e.sheets.get(&p.sheet_id).cloned())
+                }
+            });
+            (ids, sx)
+        };
+        if this.model.borrow_mut().duplicate_sheet(s).is_ok() {
+            if let Some(sx) = src_sx {
+                let new_sid = this.model.borrow().get_worksheets_properties().into_iter().find(|p| !before_ids.contains(&p.sheet_id)).map(|p| p.sheet_id);
+                if let Some(nid) = new_sid {
+                    let mut m = this.model.borrow_mut();
+                    let raw = m.get_ext();
+                    let mut ext: ext::Ext = if raw.is_empty() { ext::Ext::default() } else { serde_json::from_str(raw).unwrap_or_default() };
+                    ext.sheets.insert(nid, sx);
+                    if let Ok(json) = serde_json::to_string(&ext) {
+                        m.set_ext(json);
+                    }
+                }
+            }
+            this.changed(cx);
+        }
     }),
     (&["del-sheet"], |this, head, arg, window, cx| {
         let s: u32 = arg.parse().unwrap_or(this.sheet);
         if this.model.borrow().get_worksheets_properties().len() > 1 {
             this.model.borrow_mut().delete_sheet(s).ok();
+            if let Some(f) = &mut this.filter {
+                if f.sheet == s {
+                    this.filter = None;
+                } else if f.sheet > s {
+                    f.sheet -= 1;
+                }
+            }
             this.switch_sheet(s.saturating_sub(1), cx);
             this.changed(cx);
         }
@@ -430,8 +484,18 @@ static COMMANDS: &[(&[&str], Cmd)] = &[
         let (a, b) = (a.parse::<u32>().unwrap_or(0), b.parse::<i64>().unwrap_or(0));
         let n = this.model.borrow().get_worksheets_properties().len() as i64;
         if b >= 0 && b < n {
-            this.model.borrow_mut().move_sheet(a, b as u32).ok();
-            this.switch_sheet(b as u32, cx);
+            let b = b as u32;
+            this.model.borrow_mut().move_sheet(a, b).ok();
+            if let Some(f) = &mut this.filter {
+                if f.sheet == a {
+                    f.sheet = b;
+                } else if a < b && f.sheet > a && f.sheet <= b {
+                    f.sheet -= 1;
+                } else if b < a && f.sheet >= b && f.sheet < a {
+                    f.sheet += 1;
+                }
+            }
+            this.switch_sheet(b, cx);
             this.changed(cx);
         }
     }),

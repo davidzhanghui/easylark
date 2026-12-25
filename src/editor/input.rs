@@ -51,7 +51,7 @@ impl Editor {
         let text = if h.block == 0 { text.replace('\n', " ") } else { text.to_string() };
         let marks = self.current_marks();
         let slot = self.slot_mut(h.slot());
-        let range = range.start.min(slot.len())..range.end.min(slot.len());
+        let range = crate::line_input::clamp_str_range(&slot.text, range);
         slot.delete(range.clone());
         slot.insert(range.start, &text, marks);
         self.core.marked = (mark && !text.is_empty()).then(|| range.start..range.start + text.len());
@@ -74,7 +74,7 @@ impl Editor {
 impl EntityInputHandler for Editor {
     fn text_for_range(&mut self, r: Range<usize>, actual: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
         let t = self.head_text();
-        let range = from_utf16(&t, r.start)..from_utf16(&t, r.end);
+        let range = crate::line_input::clamp_str_range(&t, from_utf16(&t, r.start)..from_utf16(&t, r.end));
         actual.replace(to_utf16(&t, range.start)..to_utf16(&t, range.end));
         Some(t[range].to_string())
     }

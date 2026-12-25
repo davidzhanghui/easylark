@@ -543,7 +543,7 @@ impl SheetEditor {
                     (true, false) => return std::cmp::Ordering::Greater,
                     (false, true) => return std::cmp::Ordering::Less,
                     _ => match (a.1, b.1) {
-                        (Some(p), Some(q)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
+                        (Some(p), Some(q)) => p.total_cmp(&q),
                         (Some(_), None) => std::cmp::Ordering::Less,
                         (None, Some(_)) => std::cmp::Ordering::Greater,
                         _ => a.0.cmp(&b.0),
@@ -557,14 +557,38 @@ impl SheetEditor {
             std::cmp::Ordering::Equal
         });
         let styles: Vec<Vec<ironcalc::base::types::Style>> = order.iter().map(|&i| rows[i].1.clone()).collect();
-        // 单元格对象随行移动
-        let moves: Vec<(i32, i32)> = order.iter().enumerate().map(|(new, &old)| (r0 + old as i32, r0 + new as i32)).collect();
+        // 按行移动距离预先计算公式位移后的输入文本（相对引用随行调整，绝对引用保留）
+        let shifted_vals: Vec<Vec<String>> = {
+            let m = self.model.borrow();
+            order
+                .iter()
+                .enumerate()
+                .map(|(new_i, &old_i)| {
+                    let src_r = r0 + old_i as i32;
+                    let dst_r = r0 + new_i as i32;
+                    rows[old_i]
+                        .0
+                        .iter()
+                        .enumerate()
+                        .map(|(j, orig)| {
+                            if orig.starts_with('=') {
+                                m.get_model().extend_to(self.sheet, src_r, c0 + j as i32, dst_r, c0 + j as i32).unwrap_or_else(|_| orig.clone())
+                            } else {
+                                orig.clone()
+                            }
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        // 单元格对象随行移动（预建哈希映射，O(N+M)）
+        let moves: std::collections::HashMap<i32, i32> = order.iter().enumerate().map(|(new, &old)| (r0 + old as i32, r0 + new as i32)).collect();
         self.batch(|this| {
             {
                 let mut m = this.model.borrow_mut();
                 m.pause_evaluation();
-                for (i, &o) in order.iter().enumerate() {
-                    for (j, v) in rows[o].0.iter().enumerate() {
+                for (i, row_vals) in shifted_vals.iter().enumerate() {
+                    for (j, v) in row_vals.iter().enumerate() {
                         m.set_user_input(this.sheet, r0 + i as i32, c0 + j as i32, v).ok();
                     }
                 }
@@ -574,8 +598,8 @@ impl SheetEditor {
             this.paste_styles(&super::area(this.sheet, r0, c0, r1, c1), &styles);
             this.edit_sx(|x| {
                 for o in x.cells.iter_mut().filter(|o| o.r >= r0 && o.r <= r1 && o.c >= c0 && o.c <= c1) {
-                    if let Some((_, to)) = moves.iter().find(|(from, _)| *from == o.r) {
-                        o.r = *to;
+                    if let Some(&to) = moves.get(&o.r) {
+                        o.r = to;
                     }
                 }
             });
@@ -622,19 +646,33 @@ impl SheetEditor {
         if cols.is_empty() || r1 < r0 {
             return;
         }
-        let (rows, styles): (Vec<Vec<String>>, Vec<Vec<ironcalc::base::types::Style>>) = {
+        let (rows, styles, kept_map): (Vec<Vec<String>>, Vec<Vec<ironcalc::base::types::Style>>, std::collections::HashMap<i32, i32>) = {
             let m = self.model.borrow();
             let mut seen = std::collections::HashSet::new();
             let mut keep = vec![];
             let mut st = vec![];
+            let mut map = std::collections::HashMap::new();
             for r in r0..=r1 {
                 let key: Vec<String> = cols.iter().map(|c| m.get_formatted_cell_value(self.sheet, r, *c).unwrap_or_default()).collect();
                 if seen.insert(key) {
-                    keep.push((c0..=c1).map(|c| m.get_cell_content(self.sheet, r, c).unwrap_or_default()).collect());
+                    let dst_r = r0 + keep.len() as i32;
+                    map.insert(r, dst_r);
+                    keep.push(
+                        (c0..=c1)
+                            .map(|c| {
+                                let orig = m.get_cell_content(self.sheet, r, c).unwrap_or_default();
+                                if orig.starts_with('=') {
+                                    m.get_model().extend_to(self.sheet, r, c, dst_r, c).unwrap_or(orig)
+                                } else {
+                                    orig
+                                }
+                            })
+                            .collect(),
+                    );
                     st.push((c0..=c1).map(|c| m.get_model().get_style_for_cell(self.sheet, r, c).unwrap_or_default()).collect());
                 }
             }
-            (keep, st)
+            (keep, st, map)
         };
         let removed = (r1 - r0 + 1) as usize - rows.len();
         if removed == 0 {
@@ -653,7 +691,22 @@ impl SheetEditor {
                 }
             }
             this.paste_styles(&super::area(this.sheet, r0, c0, r0 + rows.len() as i32 - 1, c1), &styles);
+            this.edit_sx(|x| {
+                x.cells.retain_mut(|o| {
+                    if o.r < r0 || o.r > r1 || o.c < c0 || o.c > c1 {
+                        return true;
+                    }
+                    match kept_map.get(&o.r) {
+                        Some(&dst_r) => {
+                            o.r = dst_r;
+                            true
+                        }
+                        None => false,
+                    }
+                });
+            });
         });
+        self.apply_filter();
         self.toast = Some(format!("已删除 {removed} 行重复项，保留 {} 行", rows.len()).into());
         self.changed(cx);
     }

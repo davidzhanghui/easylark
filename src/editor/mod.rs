@@ -562,8 +562,12 @@ pub struct Editor {
     pub slash_at: Point<Pixels>,
     /// 单击弹框的延迟序号：双击会让它作废
     pub diagram_click_epoch: u64,
-    /// 各同步组上次写入同步表的内容
+    /// 各同步组上次已确认写入同步表的内容
     sync_saved: std::collections::HashMap<String, String>,
+    /// 读取同步表失败的组 ID（禁止用本地旧内容覆盖）
+    sync_unreadable: std::collections::HashSet<String>,
+    /// 写线程已提交确认、待折叠进 `sync_saved` 的同步组更新
+    sync_acked: Arc<std::sync::Mutex<Vec<(String, String)>>>,
     pub slash_scroll: ScrollHandle,
     /// 斜杠菜单滚动条的拖动状态
     pub slash_bar: crate::ui::ScrollDrag,
@@ -604,7 +608,7 @@ impl Editor {
             let now = crate::store::now_ms();
             (now, now)
         });
-        Editor {
+        let mut ed = Editor {
             doc_id,
             doc_list: Default::default(),
             content,
@@ -638,6 +642,8 @@ impl Editor {
             slash_at: point(px(0.), px(0.)),
             diagram_click_epoch: 0,
             sync_saved: Default::default(),
+            sync_unreadable: Default::default(),
+            sync_acked: Arc::new(std::sync::Mutex::new(Vec::new())),
             slash_scroll: ScrollHandle::new(),
             slash_bar: Default::default(),
             blink_on: false,
@@ -645,7 +651,18 @@ impl Editor {
             caches: RenderCaches { nbsp_w: std::cell::Cell::new(0.3), frame_times: VecDeque::with_capacity(240), ..Default::default() },
             sess: DocSession::default(),
             tb: ToolbarState { last_color: (None, Some(3)), ..Default::default() },
+        };
+        if !ed.is_protected() {
+            ed.pull_sync();
+            let new_n = ed.content.blocks.len();
+            if new_n != n {
+                ed.list.reset(new_n);
+            }
+            let start = Pos::new(if new_n > 1 { 1 } else { 0 }, 0, 0);
+            ed.core.anchor = start;
+            ed.core.head = start;
         }
+        ed
     }
 
     /// 切换到另一篇文档（复用同一个编辑器实例）。
@@ -661,8 +678,12 @@ impl Editor {
         self.saved_rev = 0;
         self.committed_rev = Arc::new(AtomicU64::new(0));
         self.save_failed = Arc::new(AtomicBool::new(false));
+        self.sync_acked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        self.sync_unreadable.clear();
         self.dirty = false;
-        self.pull_sync();
+        if !self.is_protected() {
+            self.pull_sync();
+        }
         let n = self.content.blocks.len();
         self.version += 1;
         self.list.reset(n);
@@ -671,16 +692,13 @@ impl Editor {
         // 换文档：编辑核心与会话状态整体重置（浮层、预览、阅读模式、聚焦根都指向旧文档的块）
         self.core = EditCore { anchor: start, head: start, ..Default::default() };
         self.sess = DocSession::default();
-        self.pop.slash = None;
-        self.pop.block_menu = None;
-        self.pop.lang_menu = None;
-        self.pop.lang_search = None;
-        self.pop.ordered_menu = None;
-        self.pop.mention = None;
-        self.pop.link_edit = None;
-        self.pop.diagram_view_menu = None;
-        self.pop.diagram_theme_menu = None;
-        self.pop.table_picker = None;
+        self.pop = Popups::default();
+        self.live_sheets.clear();
+        self.live_bases.clear();
+        self.countdown_fired.clear();
+        let keep_media: std::collections::HashSet<u64> =
+            self.content.blocks.iter().filter(|b| matches!(b.kind, BlockKind::Video { .. } | BlockKind::File { .. })).map(|b| b.id).collect();
+        crate::media::prune_doc_players(&keep_media);
         self.refresh_comments();
         if self.find.is_some() {
             self.refresh_find(cx);
@@ -833,7 +851,18 @@ impl Editor {
         self.block_mut(slot.0).slot_mut(slot.1).expect("slot exists")
     }
 
-    pub fn insert_blocks(&mut self, at: usize, blocks: Vec<Block>) {
+    pub fn insert_blocks(&mut self, at: usize, mut blocks: Vec<Block>) {
+        // 若插入点严格落在某个同步组内部，让新插入的非同步块继承该同步 ID，避免把一个组拆裂成同 ID 两段
+        if at > 0 && at < self.content.blocks.len() {
+            let left = self.content.blocks[at - 1].sync.clone();
+            if left.is_some() && left == self.content.blocks[at].sync {
+                for b in &mut blocks {
+                    if b.sync.is_none() {
+                        b.sync = left.clone();
+                    }
+                }
+            }
+        }
         let n = blocks.len();
         self.caches.fold_cache.get_mut().take();
         self.content.blocks.splice(at..at, blocks.into_iter().map(Arc::new));
@@ -892,6 +921,9 @@ impl Editor {
     }
 
     pub fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
         if let Some(snap) = self.core.undo_stack.pop_back() {
             self.core.redo_stack.push(Snapshot { blocks: self.content.blocks.clone(), anchor: self.core.anchor, head: self.core.head });
             self.restore(snap, cx);
@@ -899,6 +931,9 @@ impl Editor {
     }
 
     pub fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            return;
+        }
         if let Some(snap) = self.core.redo_stack.pop() {
             self.core.undo_stack.push_back(Snapshot { blocks: self.content.blocks.clone(), anchor: self.core.anchor, head: self.core.head });
             self.restore(snap, cx);
@@ -975,9 +1010,21 @@ impl Editor {
         self.dirty = false;
         self.save_task = None;
         self.save_failed.store(false, Ordering::Release);
-        self.push_sync();
+        let (sync_updates, sync_conflicts) = self.collect_sync_updates();
+        if !sync_conflicts.is_empty() {
+            self.store.report_error(format!("检测到 {} 个同步块在本文档中存在冲突片段，已跳过覆盖共享内容，请检查后保留一份", sync_conflicts.len()));
+        }
+        let on_sync_saved = if sync_updates.is_empty() {
+            None
+        } else {
+            let acked = self.sync_acked.clone();
+            let pairs = sync_updates.clone();
+            Some(Box::new(move || {
+                acked.lock().unwrap_or_else(|e| e.into_inner()).extend(pairs);
+            }) as Box<dyn FnOnce() + Send>)
+        };
         self.flush_stats();
-        self.store.save_with_ack(&self.doc_id, &self.content, rev, self.committed_rev.clone(), self.save_failed.clone());
+        self.store.save_with_ack_sync(&self.doc_id, &self.content, rev, self.committed_rev.clone(), self.save_failed.clone(), sync_updates, on_sync_saved);
         // 写库同步刷新「最后修改」时间，标题下的元信息不必等下次打开文档
         self.doc_times.1 = crate::store::now_ms();
     }
@@ -997,6 +1044,8 @@ impl Editor {
         if self.sess.image_crop.as_ref().is_some_and(|c| c.block != p.block) {
             self.crop_commit(cx);
         }
+        self.pop.prop_edit = None;
+        self.pop.link_edit = None;
         let p = self.snap_merge(self.clamp(p));
         // 光标进入折叠 / 聚焦之外的区域：先展开
         self.caches.fold_cache.get_mut().take();
@@ -1284,17 +1333,25 @@ impl Editor {
         if !q.is_empty() {
             for (bi, b) in self.content.blocks.iter().enumerate() {
                 for c in 0..b.slot_count() {
+                    if let BlockKind::Table { merges, cols, .. } = &b.kind {
+                        let (r, col) = (c / (*cols).max(1), c % (*cols).max(1));
+                        if crate::model::merge_at(merges, r, col).is_some_and(|m| m.row != r || m.col != col) {
+                            continue;
+                        }
+                    }
                     let Some(t) = b.slot(c) else { continue };
                     let lower = t.text.to_lowercase();
                     if lower.len() != t.text.len() {
-                        // 大小写转换改变了字节长度（少见），退化为精确匹配
                         for (ix, _) in t.text.match_indices(q.as_str()) {
                             matches.push((Pos::new(bi, c, ix), q.len()));
                         }
                         continue;
                     }
                     for (ix, _) in lower.match_indices(q.as_str()) {
-                        matches.push((Pos::new(bi, c, ix), q.len()));
+                        let end = ix + q.len();
+                        if t.text.is_char_boundary(ix) && t.text.is_char_boundary(end) {
+                            matches.push((Pos::new(bi, c, ix), q.len()));
+                        }
                     }
                 }
             }
@@ -1317,8 +1374,8 @@ impl Editor {
         if self.reveal_block(p.block) {
             self.list.reset(self.content.blocks.len());
         }
-        self.core.anchor = p;
-        self.core.head = Pos { offset: p.offset + len, ..p };
+        self.core.anchor = self.clamp(p);
+        self.core.head = self.clamp(Pos { offset: p.offset + len, ..p });
         self.reveal_head();
         cx.notify();
     }

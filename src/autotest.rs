@@ -541,7 +541,8 @@ static COMMANDS: &[(&[&str], Cmd)] = &[
         }
     }),
     (&["opensheet"], |cmd, arg, nums, ws, window, cx| {
-        ws.update(cx, |w, cx| w.open_embed("sheet", if arg.is_empty() { "autotest-sheet" } else { arg }, window, cx))
+        let id = if arg.is_empty() { crate::objects::create(crate::objects::ObjKind::Sheet, None) } else { arg.to_string() };
+        ws.update(cx, |w, cx| w.open_embed("sheet", &id, window, cx))
     }),
     (&["opensketch"], |cmd, arg, nums, ws, window, cx| {
         let id = if arg.is_empty() { crate::objects::create(crate::objects::ObjKind::Sketch, None) } else { arg.to_string() };
@@ -554,7 +555,8 @@ static COMMANDS: &[(&[&str], Cmd)] = &[
         }
     }),
     (&["openboard"], |cmd, arg, nums, ws, window, cx| {
-        ws.update(cx, |w, cx| w.open_embed("board", if arg.is_empty() { "autotest-board" } else { arg }, window, cx))
+        let id = if arg.is_empty() { crate::objects::create(crate::objects::ObjKind::Board, None) } else { arg.to_string() };
+        ws.update(cx, |w, cx| w.open_embed("board", &id, window, cx))
     }),
     (&["boardedit"], |cmd, arg, nums, ws, window, cx| {
         if let Some(b) = ws.read(cx).board_view() {

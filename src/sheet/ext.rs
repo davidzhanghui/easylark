@@ -350,7 +350,7 @@ pub fn split_multi(v: &str) -> Vec<String> {
 }
 
 /// 行（或列）插入 / 删除后平移一个区间：`at` 起插入 `n` 行（n < 0 为删除 -n 行）。返回 None 表示整段被删掉。
-fn shift_span(a: i32, b: i32, at: i32, n: i32) -> Option<(i32, i32)> {
+pub(crate) fn shift_span(a: i32, b: i32, at: i32, n: i32) -> Option<(i32, i32)> {
     if n >= 0 {
         let f = |x: i32| if x >= at { x + n } else { x };
         return Some((f(a), f(b)));
@@ -488,6 +488,25 @@ impl SheetX {
                     } else {
                         (d.c0, d.c1) = (a, b);
                     }
+                    if let Rule::List { src, .. } = &mut d.rule {
+                        if !src.is_empty() {
+                            *src = shift_ref(src, rows, at, n);
+                        }
+                    }
+                    true
+                }
+                None => false,
+            }
+        });
+        self.xrefs.retain_mut(|x| {
+            let v = if rows { x.r } else { x.c };
+            match shift_span(v, v, at, n) {
+                Some((a, _)) => {
+                    if rows {
+                        x.r = a;
+                    } else {
+                        x.c = a;
+                    }
                     true
                 }
                 None => false,
@@ -610,5 +629,44 @@ impl SheetEditor {
         let r = f(self);
         self.model.borrow_mut().end_batch();
         r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_moves_xrefs_and_list_src() {
+        let mut sx = SheetX {
+            dv: vec![Dv {
+                r0: 3,
+                c0: 1,
+                r1: 5,
+                c1: 2,
+                rule: Rule::List { opts: vec![], src: "E1:E5".into(), multi: false, colored: false },
+                reject: false,
+                hint: String::new(),
+            }],
+            xrefs: vec![XRef { r: 4, c: 2, obj: "abc".into(), range: "A1:B2".into() }],
+            ..Default::default()
+        };
+        sx.shift(true, 2, 3);
+        assert_eq!(sx.xrefs[0].r, 7);
+        assert_eq!(sx.dv[0].r0, 6);
+        match &sx.dv[0].rule {
+            Rule::List { src, .. } => assert_eq!(src, "E1:E8"),
+            _ => panic!("expected list rule"),
+        }
+        // 删除第 7 行应移除落在第 7 行的 xref
+        sx.shift(true, 7, -1);
+        assert!(sx.xrefs.is_empty());
+    }
+
+    #[test]
+    fn filter_label_sort_is_total_order() {
+        let mut items = vec!["1a", "10", "2", "NaN", "", "inf", "3.5", "0"];
+        items.sort_by(|a, b| super::super::sort_filter_label(a, b));
+        assert_eq!(items, vec!["0", "2", "3.5", "10", "1a", "NaN", "inf", ""]);
     }
 }

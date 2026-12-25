@@ -166,7 +166,11 @@ impl BoardEditor {
     pub(super) fn cur_cell(&self) -> Option<(u64, usize, usize)> {
         let (id, i) = self.cell_sel?;
         let e = self.single_table().filter(|e| e.id == id)?;
-        let nc = e.grid()?.ncols();
+        let g = e.grid()?;
+        let (nr, nc) = (g.nrows(), g.ncols());
+        if nr == 0 || nc == 0 || i >= nr * nc {
+            return None;
+        }
         Some((id, i / nc, i % nc))
     }
 

@@ -400,7 +400,6 @@ pub struct BoardEditor {
     /// 鼠标悬停的快捷创建圆点
     pub(super) hover_dot: Option<Side>,
     pub(super) mouse_world: Pt,
-    pub(super) clip: Vec<El>,
     pub(super) space_down: bool,
     pub(super) fitted: bool,
     pub(super) flyout: Option<Flyout>,
@@ -512,7 +511,6 @@ impl BoardEditor {
             snap_anchor: None,
             hover_dot: None,
             mouse_world: pt(0., 0.),
-            clip: vec![],
             space_down: false,
             fitted: false,
             flyout: None,

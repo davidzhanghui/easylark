@@ -20,7 +20,11 @@ pub struct Player {
     pub playing: bool,
     pub muted: bool,
     pub rate: f32,
+    last_used: u64,
 }
+
+const MAX_PLAYERS: usize = 12;
+static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 thread_local! {
     static PLAYERS: RefCell<HashMap<u64, Player>> = RefCell::new(HashMap::new());
@@ -64,7 +68,7 @@ fn create(path: &str) -> Option<Player> {
         let attrs: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(&[fmt_key, metal_key], &[&*fmt as &AnyObject, &*yes as &AnyObject]);
         let output = AVPlayerItemVideoOutput::initWithPixelBufferAttributes(AVPlayerItemVideoOutput::alloc(), Some(&attrs));
         item.addOutput(&output);
-        Some(Player { player, output, last: None, playing: false, muted: false, rate: 1.0 })
+        Some(Player { player, output, last: None, playing: false, muted: false, rate: 1.0, last_used: TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
     }
 }
 
@@ -74,8 +78,37 @@ pub fn with<R>(id: u64, path: &str, f: impl FnOnce(&mut Player) -> R) -> Option<
         if let std::collections::hash_map::Entry::Vacant(e) = p.entry(id) {
             e.insert(create(path)?);
         }
-        p.get_mut(&id).map(f)
+        // 超出容量时淘汰最久未使用且非播放中的播放器，避免 AVPlayer 与 CVPixelBuffer 无限累积
+        if p.len() > MAX_PLAYERS {
+            while p.len() > MAX_PLAYERS {
+                let victim = p.iter().filter(|(_, pl)| !pl.playing).min_by_key(|(_, pl)| pl.last_used).map(|(k, _)| *k);
+                match victim {
+                    Some(k) => {
+                        if let Some(mut pl) = p.remove(&k) {
+                            pl.pause();
+                        }
+                    }
+                    None => break,
+                }
+            }
+        }
+        let pl = p.get_mut(&id)?;
+        pl.last_used = TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(f(pl))
     })
+}
+
+/// 切换文档时释放不再属于当前文档的文档内播放器（保留带 `EXTERNAL` 标志的外部播放器）。
+pub fn prune_doc_players(keep: &std::collections::HashSet<u64>) {
+    PLAYERS.with(|p| {
+        let mut p = p.borrow_mut();
+        let drop_ids: Vec<u64> = p.keys().copied().filter(|id| (*id & EXTERNAL) == 0 && !keep.contains(id)).collect();
+        for id in drop_ids {
+            if let Some(mut pl) = p.remove(&id) {
+                pl.pause();
+            }
+        }
+    });
 }
 
 pub fn exists(id: u64) -> bool {

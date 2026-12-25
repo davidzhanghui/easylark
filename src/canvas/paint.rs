@@ -583,7 +583,7 @@ pub fn paint_shape(s: &ShapeItem, rough: bool, view: &View, window: &mut Window,
         return;
     }
     if !s.text.is_empty() {
-        let segs = super::rich::resolve(&s.spans, s.text.len(), super::Fmt { bold: s.bold, deco: s.deco, color: None });
+        let segs = super::rich::resolve_str(&s.spans, &s.text, super::Fmt { bold: s.bold, deco: s.deco, color: None });
         paint_text_rich(window, cx, &s.text, &segs, view.r(text_area(s.kind, r, s.align)), fs, text_col, s.opacity, s.align);
     }
     for (c, t) in compartments(s.kind, r).into_iter().zip(&s.rows) {

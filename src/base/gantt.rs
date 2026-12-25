@@ -85,6 +85,16 @@ fn moved_span(v: &View, mode: u8, orig: (i64, i64), dd: i64) -> (i64, i64) {
             (s, add_workdays(v, s, n))
         }
         1 => (snap_workday(v, s).min(e), e),
+        2 => {
+            let mut end = e;
+            for _ in 0..7 {
+                if v.is_workday(wday(end)) || end <= s {
+                    break;
+                }
+                end -= DAY;
+            }
+            (s, end.max(s))
+        }
         _ => (s, e),
     }
 }
@@ -382,7 +392,19 @@ impl BaseEditor {
                             .inset_0()
                             .cursor_pointer()
                             .hover(|s| s.bg(t.accent_soft))
-                            .child(div().absolute().left(px(12.)).top(px(11.)).text_size(px(12.)).text_color(t.text_muted).child("未排期 · 点击时间轴设置"))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(10.))
+                                    .top(px(9.))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(t.bg)
+                                    .text_size(px(12.))
+                                    .text_color(t.text_muted)
+                                    .child("未排期 · 点击时间轴设置"),
+                            )
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -405,6 +427,9 @@ impl BaseEditor {
             body = body.child(self.render_gantt_part_2(t, cx, &collapsed, n_task, r5.clone(), rid, tdepth, title.clone(), &tree, y)).child(lane);
         }
         body = body.child(self.render_gantt_g_add(t, cx, &lines));
+        if today_x > 0. && today_x < width {
+            grid_lines = grid_lines.child(div().absolute().left(px(today_x)).top_0().bottom_0().w(px(2.)).bg(rgb(0xf54a45)).opacity(0.65));
+        }
         list = list
             .child(
                 div().absolute().left(px(LIST_W)).top_0().right_0().h(px((lines.len() as f32 + 1.) * ROW_H).max(px(2000.))).overflow_hidden().child(grid_lines),
@@ -464,7 +489,7 @@ impl BaseEditor {
             )
             .child(list)
             .when(today_x > 0. && today_x < width, |d| {
-                d.child(div().absolute().top(px(HEAD_H - 6.)).bottom_0().left(px(LIST_W + today_x)).w(px(2.)).bg(rgb(0xf54a45)).opacity(0.8))
+                d.child(div().absolute().top(px(HEAD_H - 6.)).h(px(6.)).left(px(LIST_W + today_x)).w(px(2.)).bg(rgb(0xf54a45)).opacity(0.8))
             })
             .child(
                 canvas(
@@ -701,11 +726,22 @@ impl BaseEditor {
         let dd = (f32::from(self.mouse.x - start_x) / day_px(v.scale)).round() as i64 * DAY;
         let (s, e) = moved_span(&v, mode, orig, dd);
         let tid = self.tid.clone();
+        let time_off = |fid: &str| -> Option<i64> {
+            match self.b().fval(&tid, &rid, fid) {
+                FVal::Date(ms) => Some(ms - formula::day_start(ms)),
+                _ => None,
+            }
+        };
         if let Some(f) = v.date_field.as_ref().filter(|f| self.field(f).is_some_and(|x| !x.kind.computed())) {
-            self.bm().set_cell(&tid, &rid, f, Value::from(s));
+            let off = time_off(f).unwrap_or(0);
+            self.bm().set_cell(&tid, &rid, f, Value::from(s + off));
         }
         if let Some(f) = v.end_field.as_ref().filter(|f| self.field(f).is_some_and(|x| !x.kind.computed())) {
-            self.bm().set_cell(&tid, &rid, f, Value::from(e));
+            let orig_off = time_off(f);
+            // 仅在记录原本已有结束日期或明确拖动右端手柄时才写入结束字段，避免平移单日任务凭空造出结束日期
+            if orig_off.is_some() || mode == 2 {
+                self.bm().set_cell(&tid, &rid, f, Value::from(e + orig_off.unwrap_or(0)));
+            }
         }
         self.commit(cx);
     }

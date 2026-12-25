@@ -186,13 +186,16 @@ fn block(n: Node, indent: u8, out: &mut Vec<Block>) {
         }
         "img" => match (n.attribute("path"), n.attribute("href")) {
             (Some(path), _) => {
-                let mut b = Block::new(BlockKind::image(path), RichText::default());
-                if let BlockKind::Image { alt, width, .. } = &mut b.kind {
-                    *alt = n.attribute("caption").unwrap_or_default().to_string();
-                    *width = n.attribute("width").and_then(|w| w.parse().ok());
+                let allowed = path.starts_with(crate::assets::REF_PREFIX) || crate::assets::is_in_assets(std::path::Path::new(path));
+                if allowed {
+                    let mut b = Block::new(BlockKind::image(path), RichText::default());
+                    if let BlockKind::Image { alt, width, .. } = &mut b.kind {
+                        *alt = n.attribute("caption").unwrap_or_default().to_string();
+                        *width = n.attribute("width").and_then(|w| w.parse().ok());
+                    }
+                    b.align = align_of(n);
+                    out.push(b);
                 }
-                b.align = align_of(n);
-                out.push(b);
             }
             // 云端图片（只有链接）：保留为一个可点的链接
             (None, Some(href)) => {
@@ -208,8 +211,11 @@ fn block(n: Node, indent: u8, out: &mut Vec<Block>) {
         "figure" => {
             if let Some(src) = n.children().find(|c| c.tag_name().name() == "source") {
                 if let Some(path) = src.attribute("path") {
-                    let name = src.attribute("name").map(str::to_string).unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
-                    push(out, BlockKind::File { path: path.to_string(), name, size: 0, view: FILE_VIEW_CARD }, RichText::default(), indent, 0);
+                    let allowed = path.starts_with(crate::assets::REF_PREFIX) || crate::assets::is_in_assets(std::path::Path::new(path));
+                    if allowed {
+                        let name = src.attribute("name").map(str::to_string).unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
+                        push(out, BlockKind::File { path: path.to_string(), name, size: 0, view: FILE_VIEW_CARD }, RichText::default(), indent, 0);
+                    }
                 }
             }
         }
@@ -745,5 +751,11 @@ mod tests {
     #[test]
     fn rejects_broken_xml() {
         assert!(import("<p>没闭合").is_err());
+    }
+
+    #[test]
+    fn rejects_external_local_asset_paths() {
+        let bs = import(r#"<doc><img path="/etc/passwd"/><figure><source path="/Users/x/.ssh/id_rsa" name="k"/></figure></doc>"#).unwrap();
+        assert!(!bs.iter().any(|b| matches!(&b.kind, BlockKind::Image { .. } | BlockKind::File { .. })));
     }
 }

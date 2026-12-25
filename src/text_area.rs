@@ -637,7 +637,10 @@ impl TextArea {
         window.prevent_default();
         cx.stop_propagation();
         window.focus(&self.focus);
-        let ix = self.layout.index_for(ev.position);
+        let mut ix = self.layout.index_for(ev.position).min(self.content.len());
+        while ix > 0 && !self.content.is_char_boundary(ix) {
+            ix -= 1;
+        }
         if ev.click_count >= 4 {
             self.selected = 0..self.content.len();
             self.reversed = false;
@@ -670,7 +673,10 @@ impl TextArea {
 
     fn mouse_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.selecting && ev.pressed_button == Some(MouseButton::Left) {
-            let ix = self.layout.index_for(ev.position);
+            let mut ix = self.layout.index_for(ev.position).min(self.content.len());
+            while ix > 0 && !self.content.is_char_boundary(ix) {
+                ix -= 1;
+            }
             self.select_to(ix, cx);
         }
     }
@@ -680,7 +686,11 @@ impl TextArea {
     }
 
     fn to_utf16(&self, o: usize) -> usize {
-        self.content[..o.min(self.content.len())].encode_utf16().count()
+        let mut o = o.min(self.content.len());
+        while o > 0 && !self.content.is_char_boundary(o) {
+            o -= 1;
+        }
+        self.content[..o].encode_utf16().count()
     }
     fn from_utf16(&self, o: usize) -> usize {
         let mut u = 0;

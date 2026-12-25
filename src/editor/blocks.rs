@@ -224,16 +224,23 @@ impl Editor {
                 if v.is_empty() {
                     return;
                 }
+                let h = self.core.head;
+                if self.content.blocks.get(h.block).is_none_or(|b| b.kind.is_void() || b.slot(h.slot().1).is_none()) {
+                    return;
+                }
                 let url = if v.contains("://") || v.starts_with("mailto:") { v.to_string() } else { format!("https://{v}") };
                 self.checkpoint(EditKind::Other);
-                let h = self.core.head;
                 let rt = crate::model::RichText::styled_link(&url, &url);
-                self.slot_mut(h.slot()).insert_rich(h.offset, &rt);
-                self.core.head.offset += rt.len();
+                let offset = h.offset.min(self.slot_len(h.slot()));
+                self.slot_mut(h.slot()).insert_rich(offset, &rt);
+                self.core.head.offset = offset + rt.len();
                 self.core.anchor = self.core.head;
                 self.changed(cx);
             }
             "link_url" => {
+                if ix >= self.content.blocks.len() {
+                    return;
+                }
                 let url = if v.contains("://") { v.to_string() } else { format!("https://{v}") };
                 self.update_kind(
                     ix,
@@ -246,6 +253,9 @@ impl Editor {
                 );
             }
             "image_alt" => {
+                if ix >= self.content.blocks.len() {
+                    return;
+                }
                 self.checkpoint(EditKind::Other);
                 if let BlockKind::Image { alt, .. } = &mut self.block_mut(ix).kind {
                     *alt = v.to_string();
@@ -1084,7 +1094,12 @@ impl Editor {
         let width = content_w() - blk.indent as f32 * 26.;
         let live = self.sess.html_live == Some(blk.id);
         let path = PathBuf::from(file);
-        let state = if path.exists() { Some(crate::webview::request_file(&path, network, width, HTML_FILE_MAX_H, cx)) } else { None };
+        let effective_net = network && crate::settings::network();
+        let state = if crate::assets::is_safe_html_asset(&path) {
+            Some(crate::webview::request_file(&path, effective_net, true, width, HTML_FILE_MAX_H, cx))
+        } else {
+            None
+        };
         let frame = self.frame.clone();
         let bid = blk.id;
         let h = match &state {
@@ -1217,8 +1232,8 @@ impl Editor {
                     let f = file.to_string();
                     move |_, _, _, cx| {
                         cx.stop_propagation();
-                        if let (Ok(assets), Ok(canon)) = (crate::store::data_dir().join("assets").canonicalize(), std::path::Path::new(&f).canonicalize()) {
-                            if canon.starts_with(assets) {
+                        if crate::assets::is_safe_html_asset(std::path::Path::new(&f)) {
+                            if let Ok(canon) = std::path::Path::new(&f).canonicalize() {
                                 let _ = std::process::Command::new("/usr/bin/open").arg("--").arg(&canon).spawn();
                             }
                         }

@@ -294,6 +294,10 @@ pub fn download(rel: &Release) -> Result<PathBuf> {
         let mut out = std::fs::File::create(&zip)?;
         let mut buf = vec![0u8; 1 << 16];
         loop {
+            if !crate::settings::network() {
+                let _ = std::fs::remove_dir_all(&dir);
+                bail!("已关闭联网，下载已取消");
+            }
             let n = reader.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -350,15 +354,24 @@ while kill -0 "$pid" 2>/dev/null; do
   sleep 0.2; i=$((i+1))
   [ "$i" -gt 300 ] && fail "等待旧版本退出超时（60 秒）"
 done
-rm -rf -- "$bak"
-mv -- "$dst" "$bak" || fail "没有权限替换 $dst"
+prev_bak="${bak}.prev"
+rm -rf -- "$prev_bak"
+if [ -e "$bak" ]; then
+  mv -- "$bak" "$prev_bak" || fail "无法暂存旧回滚副本"
+fi
+if ! mv -- "$dst" "$bak"; then
+  [ -e "$prev_bak" ] && mv -- "$prev_bak" "$bak"
+  fail "没有权限替换 $dst"
+fi
 if mv -- "$new" "$dst"; then
   xattr -cr -- "$dst" 2>/dev/null
+  rm -rf -- "$prev_bak"
   rm -rf -- "$stage"
   rm -f -- "$mark"
   printf '%s 已更新到新版本\n' "$(date '+%Y-%m-%d %H:%M:%S')" >>"$log"
 else
   mv -- "$bak" "$dst" || fail "新版本替换失败，且恢复旧版本失败，请从官网重新下载安装"
+  [ -e "$prev_bak" ] && mv -- "$prev_bak" "$bak"
   fail "新版本替换失败，已恢复旧版本"
 fi
 [ "$relaunch" = "1" ] && open -- "$dst"
@@ -483,12 +496,22 @@ pub fn schedule_install(app: &Path, relaunch: bool) -> Result<()> {
 
 // ───────────── 状态机（后台线程驱动） ─────────────
 
+/// 在单次锁内原子抢占状态机，避免并发检查或重复下载破坏同一 `updates/<ver>/` 目录。
+fn try_begin(target: State) -> bool {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*g, State::Checking | State::Downloading(_)) {
+        return false;
+    }
+    *g = target;
+    CHANGED.store(true, Ordering::SeqCst);
+    true
+}
+
 /// 检查（并在 `auto_download` 时下载）。`manual` 为用户手动触发：失败也提示；自动检查失败静默。
 pub fn run(manual: bool, auto_download: bool) {
-    if matches!(state(), State::Checking | State::Downloading(_)) {
+    if !try_begin(State::Checking) {
         return;
     }
-    set(State::Checking);
     std::thread::spawn(move || match check() {
         Ok(None) => {
             record_ok();
@@ -514,7 +537,7 @@ pub fn run(manual: bool, auto_download: bool) {
 
 /// 下载某个版本（后台线程）。
 pub fn start_download(rel: Release) {
-    if matches!(state(), State::Downloading(_)) {
+    if !try_begin(State::Downloading(rel.clone())) {
         return;
     }
     std::thread::spawn(move || fetch(rel));

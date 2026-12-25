@@ -24,8 +24,8 @@ pub fn render(header: &str, body: &[(usize, String)], theme: &Theme, m: &mut dyn
             return Err(DiagramError::new(*line, "饼图数据应为 \"名称\" : 数值"));
         };
         let v: f64 = v.trim().parse().map_err(|_| DiagramError::new(*line, format!("不是数字：{}", v.trim())))?;
-        if v < 0. {
-            return Err(DiagramError::new(*line, "数值不能为负"));
+        if !v.is_finite() || v < 0. {
+            return Err(DiagramError::new(*line, "数值必须是非负有限数"));
         }
         data.push((clean_text(k), v));
     }

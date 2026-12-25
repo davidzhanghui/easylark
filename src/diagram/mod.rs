@@ -357,7 +357,10 @@ pub fn source_to_svg(src: &str, offsets: &BTreeMap<String, (f32, f32)>) -> Strin
             scene.bg = Some(Col::rgb(0xffffff));
             crate::canvas::svg::to_svg(&scene)
         }
-        Err(e) => format!("<pre>{}</pre>", e.msg),
+        Err(e) => {
+            let escaped = e.msg.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;");
+            format!("<pre>{escaped}</pre>")
+        }
     }
 }
 
@@ -504,5 +507,32 @@ mod tests {
     fn init_directive_selects_theme() {
         let (_, t) = preprocess("%%{init: {'theme':'forest'}}%%\nflowchart TD\nA-->B");
         assert_eq!(t.as_deref(), Some("forest"));
+    }
+
+    #[test]
+    fn source_to_svg_escapes_error_message() {
+        let out = source_to_svg("</pre><script>alert(1)</script>", &BTreeMap::new());
+        assert!(!out.contains("<script>"));
+        assert!(out.contains("&lt;script&gt;"));
+    }
+
+    #[test]
+    fn state_unmatched_brace_and_gantt_huge_range_do_not_panic() {
+        let err = render("stateDiagram-v2\n}\nA --> B", false, None, &mut EstimateMeasure, &BTreeMap::new());
+        assert!(err.is_err());
+
+        let gantt_overflow = render("gantt\n  t1 :2024-01-01, 999999999d", false, None, &mut EstimateMeasure, &BTreeMap::new());
+        assert!(gantt_overflow.is_err());
+
+        let gantt_wide = ok("gantt\n  t1 :0001-01-01, 1d\n  t2 :9999-12-31, 1d");
+        assert!(gantt_wide.items.len() < 1000, "大跨度甘特图刻度应受上限保护，实际 {} 项", gantt_wide.items.len());
+    }
+
+    #[test]
+    fn sequence_turkish_i_and_pie_non_finite_do_not_panic() {
+        let _ = render("sequenceDiagram\n  Alice->>Bob: hi\n  Note İ right of Alice: ok", false, None, &mut EstimateMeasure, &BTreeMap::new());
+        let _ = render("sequenceDiagram\n  Alice->>Bob: hi\n  Note over İ,Alice: ok", false, None, &mut EstimateMeasure, &BTreeMap::new());
+        assert!(render("pie\n  \"a\" : NaN\n  \"b\" : 1", false, None, &mut EstimateMeasure, &BTreeMap::new()).is_err());
+        assert!(render("pie\n  \"a\" : inf\n  \"b\" : 1", false, None, &mut EstimateMeasure, &BTreeMap::new()).is_err());
     }
 }

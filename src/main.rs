@@ -304,15 +304,17 @@ fn install_panic_log() {
     }));
 }
 
-/// 退出前：把还没编码的电子表格入队，并等写队列全部写完；返回是否全部落盘且无写错误。
+/// 退出前：先采样错误计数，再把还没编码的电子表格入队及重试失败对象，并等写队列全部写完；返回是否全部落盘且无写错误。
 pub fn flush_all() -> bool {
-    objects::flush_dirty(true);
     if let Some(s) = store::global() {
         let before = s.write_error_count();
+        objects::flush_dirty(true);
+        objects::retry_unsaved();
         let ok = s.flush();
-        return ok && s.write_error_count() == before;
+        return ok && s.write_error_count() == before && objects::all_saved();
     }
-    true
+    objects::flush_dirty(true);
+    objects::all_saved()
 }
 
 fn confirm_exit(editor: &gpui::Entity<editor::Editor>, cx: &App) -> bool {

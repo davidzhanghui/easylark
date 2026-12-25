@@ -46,19 +46,38 @@ pub fn list() -> Vec<(String, String)> {
     out
 }
 
-/// 选择值对应的 CSS 源码（读不到时为 None）。
+/// 选择值对应的 CSS 源码（读不到或路径非法时为 None）。
 pub fn source(sel: &str) -> Option<String> {
     if let Some(id) = sel.strip_prefix("builtin:") {
         return BUILTIN.iter().find(|b| b.0 == id).map(|b| b.2.to_string());
     }
-    if let Some(file) = sel.strip_prefix("user:") {
-        return std::fs::read_to_string(themes_dir().join(file)).ok();
+    if sel.starts_with("user:") {
+        let path = user_path(sel)?;
+        let dir = themes_dir().canonicalize().ok()?;
+        let canon = path.canonicalize().ok()?;
+        if !canon.starts_with(&dir) {
+            return None;
+        }
+        return std::fs::read_to_string(canon).ok();
     }
     Some(String::new())
 }
 
+/// 仅接受 `themes/` 目录下的单个 `.css` 普通文件名，拒绝路径分隔符、`..` 与绝对路径。
 pub fn user_path(sel: &str) -> Option<PathBuf> {
-    sel.strip_prefix("user:").map(|f| themes_dir().join(f))
+    let file = sel.strip_prefix("user:")?;
+    let mut comps = std::path::Path::new(file).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(name)), None) => {
+            let s = name.to_str()?;
+            if s.ends_with(".css") && !s.contains('/') && !s.contains('\\') {
+                Some(themes_dir().join(s))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// `--theme-name: "名字"`
@@ -389,5 +408,15 @@ mod tests {
                 assert!(p.is_empty(), "内置主题 {id} 有未生效的条目：{p:?}");
             }
         }
+    }
+
+    #[test]
+    fn user_theme_rejects_path_traversal_and_abs_paths() {
+        assert!(super::user_path("user:/etc/passwd").is_none());
+        assert!(super::user_path("user:../secret.css").is_none());
+        assert!(super::user_path("user:a/b.css").is_none());
+        assert!(super::user_path("user:notes.txt").is_none());
+        assert!(super::source("user:/etc/passwd").is_none());
+        assert!(super::user_path("user:my-theme.css").is_some());
     }
 }

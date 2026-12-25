@@ -279,8 +279,9 @@ impl RichText {
         self.insert_rich(len, other);
     }
 
-    /// 对区间应用样式修改。
+    /// 对区间应用样式修改（自动夹紧到合法 UTF-8 字符边界）。
     pub fn update_marks(&mut self, range: Range<usize>, f: impl Fn(&mut Marks)) {
+        let range = crate::line_input::clamp_str_range(&self.text, range);
         if range.is_empty() {
             return;
         }

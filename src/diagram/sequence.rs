@@ -54,9 +54,8 @@ pub fn render(body: &[(usize, String)], theme: &Theme, m: &mut dyn Measure) -> D
     for (line, raw) in body {
         let line = *line;
         let s = raw.trim();
-        let lower = s.to_lowercase();
-        let word = lower.split_whitespace().next().unwrap_or("");
-        match word {
+        let word = s.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        match word.as_str() {
             "participant" | "actor" => {
                 let rest = s[word.len()..].trim();
                 let (id, label) = match rest.split_once(" as ") {
@@ -96,14 +95,14 @@ pub fn render(body: &[(usize, String)], theme: &Theme, m: &mut dyn Measure) -> D
             "note" => {
                 // Note right of A: text / Note over A,B: text
                 let (head, text) = s.split_once(':').ok_or_else(|| DiagramError::new(line, "注释缺少冒号：Note right of A: 文本"))?;
-                let h = head[4..].trim();
-                let hl = h.to_lowercase();
-                let (side, who) = if let Some(r) = hl.strip_prefix("right of") {
-                    (1, &h[h.len() - r.len()..])
-                } else if let Some(r) = hl.strip_prefix("left of") {
-                    (-1, &h[h.len() - r.len()..])
-                } else if let Some(r) = hl.strip_prefix("over") {
-                    (0, &h[h.len() - r.len()..])
+                let h = head.get(4..).unwrap_or("").trim();
+                let strip_ci = |s: &str, p: &str| -> Option<usize> { s.get(..p.len()).filter(|x| x.eq_ignore_ascii_case(p)).map(|_| p.len()) };
+                let (side, who) = if let Some(n) = strip_ci(h, "right of") {
+                    (1, &h[n..])
+                } else if let Some(n) = strip_ci(h, "left of") {
+                    (-1, &h[n..])
+                } else if let Some(n) = strip_ci(h, "over") {
+                    (0, &h[n..])
                 } else {
                     return Err(DiagramError::new(line, "注释位置应为 left of / right of / over"));
                 };

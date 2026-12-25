@@ -55,10 +55,13 @@ actions!(
     ]
 );
 
-/// 文档副本：块的运行期 id 在加载时重新分配；嵌入对象（画板 / 电子表格 / 多维表格…）
+/// 文档副本：块的运行期 id 在加载时重新分配；清除同步块绑定；嵌入对象（画板 / 电子表格 / 多维表格…）
 /// 逐个深拷贝，不然副本和原件改的是同一个对象。标题加「副本」。
 fn duplicate_content(mut c: DocContent) -> DocContent {
     for b in c.blocks.iter_mut() {
+        if b.sync.is_some() {
+            std::sync::Arc::make_mut(b).sync = None;
+        }
         if let BlockKind::Embed { id, .. } = &b.kind {
             if let Some(n) = crate::objects::duplicate(id) {
                 if let BlockKind::Embed { id, .. } = &mut std::sync::Arc::make_mut(b).kind {
@@ -379,11 +382,20 @@ impl Workspace {
     pub fn apply_template(&mut self, builtin: Option<usize>, json: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let new_doc = self.template_picker.take().unwrap_or(true);
         let cur_title = self.editor.read(cx).content.blocks.first().map(|b| b.text.text.clone()).unwrap_or_default();
-        let (title, blocks) = match (builtin, json) {
+        let (title, mut blocks) = match (builtin, json) {
             (Some(i), _) => crate::templates::builtin_blocks(&crate::templates::BUILTIN[i], &cur_title),
             (_, Some(j)) => crate::templates::user_blocks(&j, &cur_title),
             _ => return,
         };
+        // 用户模板中携带的嵌入对象须深拷贝，避免新文档/目标文档与原文档共享同一份对象
+        for b in &mut blocks {
+            b.sync = None;
+            if let BlockKind::Embed { id, .. } = &mut b.kind {
+                if let Some(copy) = crate::objects::duplicate(id) {
+                    *id = copy;
+                }
+            }
+        }
         if new_doc {
             self.create_doc(None, crate::templates::to_doc(title, blocks), window, cx);
         } else {
@@ -398,18 +410,22 @@ impl Workspace {
         self.editor.update(cx, |e, cx| e.save_now(cx));
         let content = self.editor.read(cx).content.clone();
         let name = content.blocks.first().map(|b| b.text.text.clone()).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "未命名模板".into());
-        // 折叠状态是视图状态，模板里不带
+        // 折叠状态与同步块绑定是文档实例状态，模板里不带
         let blocks: Vec<crate::model::Block> = content
             .blocks
             .iter()
             .map(|b| {
                 let mut b = (**b).clone();
                 b.collapsed = false;
+                b.sync = None;
                 b
             })
             .collect();
-        self.store.save_template(&name, &crate::model::try_blocks_to_json(&blocks).unwrap_or_default());
-        self.show_toast(format!("已保存为模板「{name}」"), cx);
+        if self.store.save_template(&name, &crate::model::try_blocks_to_json(&blocks).unwrap_or_default()).is_some() {
+            self.show_toast(format!("已保存为模板「{name}」"), cx);
+        } else {
+            self.show_toast("保存模板失败，请重试".into(), cx);
+        }
     }
 
     fn render_templates(&self, t: &Theme, vp_h: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
@@ -729,9 +745,14 @@ impl Workspace {
             this.apply_theme(window, cx);
         });
         let mut expanded = HashSet::new();
-        // 展开当前文档的所有祖先
+        // 展开当前文档的所有祖先（防成环）
+        let mut seen = HashSet::new();
+        seen.insert(current.clone());
         let mut p = docs.iter().find(|d| d.id == current).and_then(|d| d.parent.clone());
         while let Some(pid) = p {
+            if !seen.insert(pid.clone()) {
+                break;
+            }
             expanded.insert(pid.clone());
             p = docs.iter().find(|d| d.id == pid).and_then(|d| d.parent.clone());
         }
@@ -1013,6 +1034,10 @@ impl Workspace {
             window.focus(&self.editor.focus_handle(cx));
             return;
         }
+        if self.docs.iter().any(|d| d.id == id && d.deleted) {
+            self.show_toast("文档已在回收站，请先恢复后再打开".into(), cx);
+            return;
+        }
         self.editor.update(cx, |e, _| e.save_now_queued());
         let flushed = self.store.flush();
         let current_missing = self.store.doc_missing(&self.current);
@@ -1042,8 +1067,13 @@ impl Workspace {
         self.editor.update(cx, |e, cx| e.load(id.to_string(), content, cx));
         self.apply_read_mode(cx);
         self.reload_docs();
+        let mut seen = HashSet::new();
+        seen.insert(id.to_string());
         let mut p = self.docs.iter().find(|d| d.id == id).and_then(|d| d.parent.clone());
         while let Some(pid) = p {
+            if !seen.insert(pid.clone()) {
+                break;
+            }
             self.expanded.insert(pid.clone());
             p = self.docs.iter().find(|d| d.id == pid).and_then(|d| d.parent.clone());
         }
@@ -1053,7 +1083,10 @@ impl Workspace {
 
     fn create_doc(&mut self, parent: Option<String>, content: DocContent, window: &mut Window, cx: &mut Context<Self>) -> String {
         self.editor.update(cx, |e, cx| e.save_now(cx));
-        let id = self.store.create(parent.as_deref(), &content);
+        let Some(id) = self.store.try_create(parent.as_deref(), &content) else {
+            self.show_toast("创建文档失败，请重试".into(), cx);
+            return String::new();
+        };
         if let Some(p) = parent {
             self.expanded.insert(p);
         }
@@ -1083,8 +1116,10 @@ impl Workspace {
             }
         };
         let parent = self.docs.iter().find(|d| d.id == id).and_then(|d| d.parent.clone());
-        self.create_doc(parent, duplicate_content(content), window, cx);
-        self.show_toast(crate::i18n::tr("已创建副本").into(), cx);
+        let created = self.create_doc(parent, duplicate_content(content), window, cx);
+        if !created.is_empty() {
+            self.show_toast(crate::i18n::tr("已创建副本").into(), cx);
+        }
     }
 
     fn trash_doc_id(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1144,7 +1179,12 @@ impl Workspace {
         let Some(c) = self.confirm.take() else { return };
         match c.action {
             ConfirmAction::Purge(id) => {
-                self.store.purge(&id);
+                if !self.store.purge(&id) {
+                    self.show_toast("永久删除失败，请重试".into(), cx);
+                    window.focus(&self.editor.focus_handle(cx));
+                    cx.notify();
+                    return;
+                }
                 self.reload_docs();
                 if self.docs.iter().find(|d| d.id == self.current).is_none_or(|d| d.deleted) {
                     match self.docs.iter().find(|d| !d.deleted).map(|d| d.id.clone()) {
@@ -1375,13 +1415,14 @@ impl Workspace {
             this.update(cx, |this, cx| {
                 this.editor.update(cx, |e, cx| e.save_now(cx));
                 crate::objects::flush_dirty(true);
+                crate::objects::retry_unsaved();
                 this.show_toast("正在导出备份…".into(), cx);
             })
             .ok();
             let dest = path.clone();
             let res = cx
                 .background_spawn(async move {
-                    if !store.flush() || store.write_error_count() != errors {
+                    if !store.flush() || store.write_error_count() != errors || !crate::objects::all_saved() {
                         anyhow::bail!("写入失败或超时，已取消备份");
                     }
                     crate::backup::export(&store, &dest)
@@ -1527,17 +1568,7 @@ impl Workspace {
                             }
                             continue;
                         }
-                        let mut blocks = convert::md_to_blocks(&s);
-                        if let Some(first) = blocks.first() {
-                            if first.kind == (BlockKind::Heading { level: 1 }) {
-                                let mut t = blocks.remove(0);
-                                t.kind = BlockKind::Title;
-                                blocks.insert(0, t);
-                            }
-                        }
-                        if blocks.first().is_none_or(|b| b.kind != BlockKind::Title) {
-                            blocks.insert(0, crate::model::Block::new(BlockKind::Title, crate::model::RichText::plain(stem)));
-                        }
+                        let blocks = convert::promote_md_doc(convert::md_to_blocks(&s), &stem);
                         parsed.push(DocContent::from_blocks(blocks));
                     }
                     let ids = match store.create_batch(parent_for_bg.as_deref(), parsed) {
@@ -2518,10 +2549,13 @@ impl Workspace {
                                 }))
                                 .child(icon_button(SharedString::from(format!("rs-{}", d.id)), "restore", "恢复", cx).on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        this.store.set_deleted(&a, false);
-                                        this.reload_docs();
-                                        this.open_doc(&a.clone(), window, cx);
-                                        this.show_toast("已恢复".into(), cx);
+                                        if this.store.set_deleted(&a, false) {
+                                            this.reload_docs();
+                                            this.open_doc(&a.clone(), window, cx);
+                                            this.show_toast("已恢复".into(), cx);
+                                        } else {
+                                            this.show_toast("恢复失败，请重试".into(), cx);
+                                        }
                                     },
                                 )))
                                 .child(
@@ -2603,9 +2637,14 @@ impl Workspace {
         let read_only = editor.is_read_only();
         // 面包屑：祖先文档
         let mut crumbs: Vec<(String, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        seen.insert(self.current.clone());
         let mut p = self.docs.iter().find(|d| d.id == self.current).and_then(|d| d.parent.clone());
         while let Some(pid) = p {
-            if let Some(d) = self.docs.iter().find(|d| d.id == pid) {
+            if !seen.insert(pid.clone()) {
+                break;
+            }
+            if let Some(d) = self.docs.iter().find(|d| d.id == pid && !d.deleted) {
                 crumbs.insert(0, (d.id.clone(), d.title.clone()));
                 p = d.parent.clone();
             } else {

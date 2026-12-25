@@ -873,12 +873,13 @@ impl BoardEditor {
                     return;
                 }
                 // ⌥ 拖动：先原地复制一份，拖动的是副本
-                if ev.modifiers.alt {
+                let duplicated = ev.modifiers.alt;
+                if duplicated {
                     let els: Vec<El> = self.doc.els.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
                     self.insert_copies(els, 0.);
                 }
                 let orig = self.move_set();
-                self.drag = Some(Drag::Move { start: p, orig, moved: false });
+                self.drag = Some(Drag::Move { start: p, orig, moved: duplicated });
             }
             None => {
                 if ev.click_count >= 2 {
@@ -1182,8 +1183,17 @@ impl BoardEditor {
                         e.font_size = (font * e.h / orig.h).clamp(8., 200.);
                     }
                     // 表格 / 泳道：行列等比缩放；泳道里的图形按比例跟着移动
+                    let title_h = e.title_h();
                     if let (Some((c0, r0)), ElKind::Table { cols, rows, .. }) = (&grid, &mut e.kind) {
-                        let (sw, sh) = (e.w / orig.w.max(1.), (e.h - (orig.h - r0.iter().sum::<f32>())) / r0.iter().sum::<f32>().max(1.));
+                        let min_h = title_h + rows.len() as f32 * 24.;
+                        if e.h < min_h {
+                            if matches!(handle, 0..=2) {
+                                e.y -= min_h - e.h;
+                            }
+                            e.h = min_h;
+                        }
+                        let sw = (e.w / orig.w.max(1.)).max(0.05);
+                        let sh = ((e.h - (orig.h - r0.iter().sum::<f32>())) / r0.iter().sum::<f32>().max(1.)).max(0.05);
                         *cols = c0.iter().map(|c| c * sw).collect();
                         *rows = r0.iter().map(|r| r * sh).collect();
                     }

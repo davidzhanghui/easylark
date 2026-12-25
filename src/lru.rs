@@ -95,6 +95,14 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         self.map.iter_mut().map(|(k, x)| (k, &mut x.0))
     }
 
+    pub fn iter_values(&self) -> impl Iterator<Item = &V> {
+        self.map.values().map(|x| &x.0)
+    }
+
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.map.iter().map(|(k, x)| (k, &x.0))
+    }
+
     /// 超过容量时，从最久未使用的开始淘汰 `can_evict` 允许的条目，直到降到容量的 3/4。返回被淘汰的 key。
     pub fn evict_where(&mut self, can_evict: impl Fn(&K, &V) -> bool) -> Vec<K> {
         if self.map.len() <= self.cap {

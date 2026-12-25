@@ -427,12 +427,17 @@ impl Editor {
 
     pub fn slash_query(&self) -> String {
         let Some(sm) = &self.pop.slash else { return String::new() };
-        let t = &self.content.blocks[sm.block].text.text;
-        let first_len = t[sm.start..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        let Some(t) = self.content.blocks.get(sm.block).map(|b| &b.text.text) else { return String::new() };
+        let Some(after) = t.get(sm.start..) else { return String::new() };
+        let first_len = after.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
         t.get(sm.start + first_len..self.core.head.offset).unwrap_or("").to_string()
     }
 
     pub fn apply_slash(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.guard_writable(cx) {
+            self.pop.slash = None;
+            return;
+        }
         let items = filter_slash(&self.slash_query());
         let Some(sm) = self.pop.slash.take() else { return };
         let Some(item) = items.into_iter().nth(index) else { return };
@@ -522,7 +527,7 @@ impl Editor {
                 self.core.head = Pos::new(at, 0, 0);
             }
             SlashAction::Html => {
-                let at = insert_new(self, Block::new(BlockKind::Html { scripts: false, file: String::new(), network: true }, RichText::default()));
+                let at = insert_new(self, Block::new(BlockKind::Html { scripts: false, file: String::new(), network: false }, RichText::default()));
                 self.core.head = Pos::new(at, 0, 0);
             }
             SlashAction::Toc => {
@@ -672,6 +677,11 @@ impl Editor {
             return;
         }
         let (sb, eb) = (s.block, e.block);
+        let end_ix = if self.content.blocks[eb].collapsed && e == self.slot_end(eb) {
+            super::fold::subtree(&self.content.blocks, eb).end.saturating_sub(1).max(eb)
+        } else {
+            eb
+        };
         let sblk = (*self.content.blocks[sb]).clone();
         let eblk = (*self.content.blocks[eb]).clone();
         let mut start_keep = None;
@@ -701,6 +711,11 @@ impl Editor {
                 end_keep = Some(b);
             }
         }
+        if end_ix > eb {
+            if let Some(ref mut b) = end_keep {
+                b.collapsed = false;
+            }
+        }
         let start_kept = start_keep.is_some();
         let mut out: Vec<Block> = Vec::new();
         match (start_keep, end_keep) {
@@ -721,8 +736,8 @@ impl Editor {
             out.push(Block::text(""));
         }
         let n = out.len();
-        self.content.blocks.splice(sb..=eb, out.into_iter().map(Arc::new));
-        self.list.splice(sb..eb + 1, n);
+        self.content.blocks.splice(sb..=end_ix, out.into_iter().map(Arc::new));
+        self.list.splice(sb..end_ix + 1, n);
         // 从标题选到最后一个块的末尾时只剩标题：和 remove_blocks 一样补一个空段落
         if self.content.blocks.len() == 1 {
             self.insert_blocks(1, vec![Block::text("")]);
@@ -787,6 +802,10 @@ impl Editor {
             return;
         }
         let prev = h.block - 1;
+        let hidden = super::fold::hidden_mask(&self.content.blocks, self.focus_ix());
+        if hidden.get(prev).copied().unwrap_or(false) || self.content.blocks[prev].collapsed {
+            return;
+        }
         let pk = self.content.blocks[prev].kind.clone();
         let cur_text = self.content.blocks[h.block].text.clone();
         if pk.is_textual() {
@@ -848,6 +867,10 @@ impl Editor {
         }
         let next = h.block + 1;
         if next >= self.content.blocks.len() {
+            return;
+        }
+        let hidden = super::fold::hidden_mask(&self.content.blocks, self.focus_ix());
+        if self.content.blocks[h.block].collapsed || hidden.get(next).copied().unwrap_or(false) {
             return;
         }
         let nk = self.content.blocks[next].kind.clone();
@@ -998,6 +1021,9 @@ impl Editor {
                 };
                 let mut nb = Block::new(kind, RichText::default());
                 nb.indent = blk.indent;
+                if blk.sync.is_some() && h.block > 0 && self.content.blocks[h.block - 1].sync == blk.sync {
+                    nb.sync = blk.sync.clone();
+                }
                 // 指定编号属于「列表在这里的位置」：交给插在上方的新项，原项接着往下数
                 if blk.num.is_some() {
                     nb.num = blk.num;
@@ -1015,6 +1041,10 @@ impl Editor {
                 };
                 let mut nb = Block::new(kind, tail);
                 nb.indent = blk.indent;
+                let inside_sync = blk.sync.is_some() && (!nb.text.is_empty() || self.content.blocks.get(h.block + 1).is_some_and(|n| n.sync == blk.sync));
+                if inside_sync {
+                    nb.sync = blk.sync.clone();
+                }
                 if blk.collapsed && !matches!(blk.kind, BlockKind::Heading { .. }) {
                     // 收起的项：新的同级项接在整棵子树后面（Workflowy 的行为）
                     let at = super::fold::subtree(&self.content.blocks, h.block).end;
@@ -1357,7 +1387,7 @@ impl Editor {
     // ───────────── 块操作 ─────────────
 
     pub fn duplicate_block_at(&mut self, b: usize, cx: &mut Context<Self>) {
-        if b == 0 {
+        if b == 0 || !self.guard_writable(cx) {
             return;
         }
         self.checkpoint(EditKind::Other);
@@ -1371,8 +1401,15 @@ impl Editor {
                 *id = n;
             }
         }
-        self.insert_blocks(b + 1, vec![copy]);
-        self.core.head = Pos::new(b + 1, 0, 0);
+        // 若原块位于多块同步组内部，把独立副本放在整组末尾之后，避免拆裂同步组
+        let mut at = b + 1;
+        if let Some(sid) = self.content.blocks[b].sync.as_deref() {
+            while at < self.content.blocks.len() && self.content.blocks[at].sync.as_deref() == Some(sid) {
+                at += 1;
+            }
+        }
+        self.insert_blocks(at, vec![copy]);
+        self.core.head = Pos::new(at, 0, 0);
         self.core.anchor = self.core.head;
         self.pop.block_menu = None;
         self.changed(cx);
@@ -1391,13 +1428,29 @@ impl Editor {
         self.core.head = self.clamp(Pos::new(b.min(self.content.blocks.len() - 1), 0, 0));
         self.core.anchor = self.core.head;
         self.pop.block_menu = None;
+        self.pop.slash = None;
         self.changed(cx);
     }
 
-    /// 把块 from 移动到 to 之前（拖拽排序）。
-    pub fn move_block_to(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+    /// 把块 from 移动到 to 之前（拖拽排序）。避免把非同步块插入同步组内部。
+    pub fn move_block_to(&mut self, from: usize, mut to: usize, cx: &mut Context<Self>) {
         if from == 0 || to == 0 || from == to || from + 1 == to {
             return;
+        }
+        self.pop.slash = None;
+        // 目标落点严格在另一同步组内部时，吸附到该组边界之外，防止拆裂同步组
+        if to < self.content.blocks.len() {
+            let from_sync = self.content.blocks[from].sync.as_deref();
+            if let Some(sid) = self.content.blocks[to].sync.as_deref() {
+                if self.content.blocks[to - 1].sync.as_deref() == Some(sid) && from_sync != Some(sid) {
+                    while to < self.content.blocks.len() && self.content.blocks[to].sync.as_deref() == Some(sid) {
+                        to += 1;
+                    }
+                    if to == from || to == from + 1 {
+                        return;
+                    }
+                }
+            }
         }
         self.checkpoint(EditKind::Other);
         let blk = self.content.blocks.remove(from);
@@ -1412,25 +1465,56 @@ impl Editor {
 
     pub(crate) fn move_block(&mut self, d: i32, cx: &mut Context<Self>) {
         let (s, e) = self.sel();
-        let (s, e) = (s.block.max(1), e.block);
+        let s = s.block.max(1);
+        let mut e = e.block;
         // 选区只在标题里（e == 0）时没有可移动的块；否则 e - s 会下溢
-        if e < s || (d < 0 && s <= 1) || (d > 0 && e + 1 >= self.content.blocks.len()) {
+        if e < s {
             return;
         }
-        self.checkpoint(EditKind::Other);
-        if d < 0 {
-            let blk = self.content.blocks.remove(s - 1);
-            self.content.blocks.insert(e, blk);
-            self.list.splice(s - 1..e + 1, e - s + 2);
-        } else {
-            let blk = self.content.blocks.remove(e + 1);
-            self.content.blocks.insert(s, blk);
-            self.list.splice(s..e + 2, e - s + 2);
+        // 折叠块连同其隐藏子树一起移动
+        if self.content.blocks.get(e).is_some_and(|b| b.collapsed) {
+            e = super::fold::subtree(&self.content.blocks, e).end.saturating_sub(1).max(e);
         }
+        let (lo, hi, rot, shift) = if d < 0 {
+            if s <= 1 {
+                return;
+            }
+            let prev = self.visible_from(s - 1, false).unwrap_or(s - 1);
+            if prev < 1 {
+                return;
+            }
+            let nb_len = s - prev;
+            (prev, e + 1, nb_len, -(nb_len as i32))
+        } else {
+            if e + 1 >= self.content.blocks.len() {
+                return;
+            }
+            let next = e + 1;
+            let next_end = if self.content.blocks[next].collapsed { super::fold::subtree(&self.content.blocks, next).end.max(next + 1) } else { next + 1 };
+            let nb_len = next_end - next;
+            (s, next_end, e - s + 1, nb_len as i32)
+        };
+        // 避免单步上下移把同步组拆成两段
+        let cross_sync = if d < 0 {
+            self.content.blocks[s - 1].sync.is_some() && self.content.blocks.get(s).is_some_and(|b| b.sync == self.content.blocks[s - 1].sync)
+                || (lo > 1 && self.content.blocks[lo - 1].sync.is_some() && self.content.blocks[lo].sync == self.content.blocks[lo - 1].sync)
+        } else {
+            self.content.blocks[e + 1].sync.is_some() && self.content.blocks[e].sync == self.content.blocks[e + 1].sync
+                || (hi < self.content.blocks.len()
+                    && self.content.blocks[hi].sync.is_some()
+                    && self.content.blocks[hi - 1].sync == self.content.blocks[hi].sync)
+        };
+        if cross_sync {
+            return;
+        }
+        self.pop.slash = None;
+        self.checkpoint(EditKind::Other);
+        self.content.blocks[lo..hi].rotate_left(rot);
+        self.list.splice(lo..hi, hi - lo);
         // 标题不随之移动：只平移落在被移动区间里的端点
         for p in [&mut self.core.head, &mut self.core.anchor] {
-            if p.block >= s {
-                p.block = (p.block as i32 + d) as usize;
+            if (s..=e).contains(&p.block) {
+                p.block = (p.block as i32 + shift) as usize;
             }
         }
         self.changed(cx);
@@ -1668,7 +1752,7 @@ impl Editor {
         if remove_all {
             self.remove_blocks(b..b + 1);
         }
-        self.core.head = self.clamp(Pos::new(b, self.core.head.cell, 0));
+        self.core.head = self.snap_merge(self.clamp(Pos::new(b, self.core.head.cell, 0)));
         self.core.anchor = self.core.head;
         self.changed(cx);
     }
@@ -2147,6 +2231,9 @@ impl Editor {
     }
 
     pub fn apply_link(&mut self, slot: (usize, usize), range: Range<usize>, url: &str, cx: &mut Context<Self>) {
+        if self.content.blocks.get(slot.0).is_none_or(|b| b.kind.is_void() || b.slot(slot.1).is_none()) {
+            return;
+        }
         self.checkpoint(EditKind::Other);
         let url = url.to_string();
         let url = if url.is_empty() || url.contains("://") || url.starts_with("mailto:") { url } else { format!("https://{url}") };

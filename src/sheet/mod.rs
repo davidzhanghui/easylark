@@ -22,7 +22,7 @@ mod commands;
 mod data;
 mod dialogs;
 mod edit;
-mod ext;
+pub(crate) mod ext;
 mod funcs;
 pub mod icons;
 mod menu;
@@ -549,8 +549,13 @@ impl SheetEditor {
         self.changed(cx);
     }
 
-    /// 该格的值是否符合数据验证。
+    /// 该格的值是否符合数据验证（下拉列表支持静态选项与 `src` 区域引用）。
     pub(crate) fn valid_at(&self, dv: &ext::Dv, r: i32, c: i32) -> bool {
+        if let ext::Rule::List { .. } = &dv.rule {
+            let shown = self.model.borrow().get_formatted_cell_value(self.sheet, r, c).unwrap_or_default();
+            let (opts, multi, _) = self.list_opts(r, c).unwrap_or_default();
+            return if multi { ext::split_multi(&shown).iter().all(|v| opts.iter().any(|o| &o.text == v)) } else { opts.iter().any(|o| o.text == shown) };
+        }
         let m = self.model.borrow();
         let shown = m.get_formatted_cell_value(self.sheet, r, c).unwrap_or_default();
         let num = match m.get_model().get_cell_value_by_index(self.sheet, r, c) {
@@ -1356,14 +1361,16 @@ impl SheetEditor {
             self.anchor = cur;
             self.cur = Cell { r: cur.r + rows - 1, c: cur.c + cols - 1 };
         } else {
-            // 单个值粘贴到整个选区（同类）
+            // 单个值粘贴到整个选区（同类），合并为一步撤销
             let a = self.sel_used();
-            let mut m = self.model.borrow_mut();
-            for r in a.row..a.row + a.height {
-                for c in a.column..a.column + a.width {
-                    m.set_user_input(self.sheet, r, c, tsv).ok();
+            self.batch(|this| {
+                let mut m = this.model.borrow_mut();
+                for r in a.row..a.row + a.height {
+                    for c in a.column..a.column + a.width {
+                        m.set_user_input(this.sheet, r, c, tsv).ok();
+                    }
                 }
-            }
+            });
         }
         self.changed(cx);
         self.sync_formula(cx);
@@ -1439,7 +1446,7 @@ impl SheetEditor {
         self.changed(cx);
     }
 
-    /// 排序：选区（多行时）或当前数据区，按当前列；首行有文字表头时视为表头（「数据含标题行」）。
+    /// 排序：选区（多行时）或当前数据区，按当前列；统一复用 `sort_by` 以保证公式位移、样式/扩展对象迁移与批量撤销。
     pub(crate) fn sort(&mut self, asc: bool, col: Option<i32>, cx: &mut Context<Self>) {
         self.commit_edit(cx);
         let a = self.sel_area();
@@ -1456,51 +1463,9 @@ impl SheetEditor {
         if rows.1 <= rows.0 {
             return;
         }
-        let data: Vec<(Vec<String>, String, Option<f64>)> = {
-            let m = self.model.borrow();
-            (rows.0..=rows.1)
-                .map(|r| {
-                    let contents: Vec<String> = (cols.0..=cols.1).map(|c| m.get_cell_content(self.sheet, r, c).unwrap_or_default()).collect();
-                    let shown = m.get_formatted_cell_value(self.sheet, r, key_col).unwrap_or_default();
-                    let num = matches!(m.get_cell_type(self.sheet, r, key_col), Ok(CellType::Number))
-                        .then(|| shown.replace([',', '¥', '$', '%'], "").parse::<f64>().ok())
-                        .flatten();
-                    (contents, shown, num)
-                })
-                .collect()
-        };
-        let mut data = data;
-        data.sort_by(|x, y| {
-            // 空值始终排在最后；数字在文字前
-            let ord = match ((x.1.is_empty(), x.2, &x.1), (y.1.is_empty(), y.2, &y.1)) {
-                ((true, ..), (true, ..)) => std::cmp::Ordering::Equal,
-                ((true, ..), _) => return std::cmp::Ordering::Greater,
-                (_, (true, ..)) => return std::cmp::Ordering::Less,
-                ((_, Some(p), _), (_, Some(q), _)) => p.partial_cmp(&q).unwrap_or(std::cmp::Ordering::Equal),
-                ((_, Some(_), _), _) => std::cmp::Ordering::Less,
-                (_, (_, Some(_), _)) => std::cmp::Ordering::Greater,
-                ((_, _, a), (_, _, b)) => a.cmp(b),
-            };
-            if asc {
-                ord
-            } else {
-                ord.reverse()
-            }
-        });
-        {
-            let mut m = self.model.borrow_mut();
-            m.pause_evaluation();
-            for (i, row) in data.iter().enumerate() {
-                for (j, v) in row.0.iter().enumerate() {
-                    m.set_user_input(self.sheet, rows.0 + i as i32, cols.0 + j as i32, v).ok();
-                }
-            }
-            m.resume_evaluation();
-            m.evaluate();
-        }
-        self.apply_filter();
+        self.sort_by((rows.0, cols.0, rows.1, cols.1), false, &[(key_col, asc)], cx);
         self.toast = Some(format!("已按 {} 列{}排序", col_name(key_col), if asc { "升序" } else { "降序" }).into());
-        self.changed(cx);
+        cx.notify();
     }
 
     /// 自动求和（⌘⌥=）：在当前格写入对上方（或左侧）连续数字的 SUM，并进入编辑让你确认。
@@ -1508,12 +1473,15 @@ impl SheetEditor {
         let numeric = |s: &Self, r: i32, c: i32| matches!(s.model.borrow().get_cell_type(s.sheet, r, c), Ok(CellType::Number)) && !s.is_empty(r, c);
         let a = self.sel_area();
         if self.kind == SelKind::Cells && a.height > 1 {
-            // 选中一片数字：在下方一行逐列求和
+            // 选中一片数字：在下方一行逐列求和，合并为一步撤销
             let r = a.row + a.height;
-            for c in a.column..a.column + a.width {
-                let f = format!("=SUM({}:{})", addr(a.row, c), addr(r - 1, c));
-                self.model.borrow_mut().set_user_input(self.sheet, r, c, &f).ok();
-            }
+            self.batch(|this| {
+                let mut m = this.model.borrow_mut();
+                for c in a.column..a.column + a.width {
+                    let f = format!("=SUM({}:{})", addr(a.row, c), addr(r - 1, c));
+                    m.set_user_input(this.sheet, r, c, &f).ok();
+                }
+            });
             self.changed(cx);
             return;
         }
@@ -1610,6 +1578,44 @@ impl SheetEditor {
                 self.anchor = self.cur;
             }
             _ => {}
+        }
+        // 同步平移或清理当前工作表的筛选范围
+        if let Some((rows, at, delta)) = match what {
+            "row-above" => Some((true, r0, n_r)),
+            "row-below" => Some((true, r1 + 1, n_r)),
+            "col-left" => Some((false, c0, n_c)),
+            "col-right" => Some((false, c1 + 1, n_c)),
+            "del-rows" => Some((true, r0, -cnt_r)),
+            "del-cols" => Some((false, c0, -cnt_c)),
+            _ => None,
+        } {
+            if self.filter.as_ref().is_some_and(|f| f.sheet == self.sheet) {
+                let mut clear = false;
+                if let Some(f) = self.filter.as_mut() {
+                    if rows {
+                        match ext::shift_span(f.head, f.last, at, delta) {
+                            Some((a, b)) => (f.head, f.last) = (a, b),
+                            None => clear = true,
+                        }
+                    } else {
+                        match ext::shift_span(f.c0, f.c1, at, delta) {
+                            Some((a, b)) => {
+                                (f.c0, f.c1) = (a, b);
+                                f.excl = std::mem::take(&mut f.excl)
+                                    .into_iter()
+                                    .filter_map(|(c, e)| ext::shift_span(c, c, at, delta).map(|(nc, _)| (nc, e)))
+                                    .collect();
+                            }
+                            None => clear = true,
+                        }
+                    }
+                }
+                if clear {
+                    self.filter = None;
+                } else {
+                    self.apply_filter();
+                }
+            }
         }
         self.changed(cx);
         self.sync_formula(cx);
@@ -1715,13 +1721,35 @@ impl SheetEditor {
                 }
             }
         }
-        counts.sort_by(|a, b| match (a.0.parse::<f64>(), b.0.parse::<f64>()) {
-            (Ok(x), Ok(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-            _ => (a.0.is_empty(), &a.0).cmp(&(b.0.is_empty(), &b.0)),
-        });
+        counts.sort_by(|a, b| sort_filter_label(&a.0, &b.0));
         counts
     }
+}
 
+/// 筛选值排序：有限数值优先按 `total_cmp` 排，非空文本按字典序排，空值放最后（避免数字/文本混合构成非传递环）。
+fn sort_filter_label(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> (u8, Option<f64>) {
+        if s.is_empty() {
+            (2u8, None)
+        } else if let Ok(v) = s.parse::<f64>() {
+            if v.is_finite() {
+                (0u8, Some(v))
+            } else {
+                (1u8, None)
+            }
+        } else {
+            (1u8, None)
+        }
+    };
+    let (ka, va) = parse(a);
+    let (kb, vb) = parse(b);
+    ka.cmp(&kb).then_with(|| match (va, vb) {
+        (Some(x), Some(y)) => x.total_cmp(&y),
+        _ => a.cmp(b),
+    })
+}
+
+impl SheetEditor {
     fn apply_filter(&mut self) {
         let Some(f) = &self.filter else { return };
         let mut hidden = HashSet::new();

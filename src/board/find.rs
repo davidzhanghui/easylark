@@ -209,7 +209,13 @@ impl BoardEditor {
         self.snapshot();
         if let Some(i) = self.doc.index(h.id) {
             let mut t = self.doc.els[i].part_text(h.part).to_string();
+            let old_len = t.len();
             t.replace_range(h.start..h.end, &with);
+            if h.part == Part::Main && !self.doc.els[i].spans.is_empty() {
+                let base = crate::canvas::rich::Fmt { bold: self.doc.els[i].bold, deco: self.doc.els[i].deco, color: None };
+                let fmt = crate::canvas::rich::fmt_at(&self.doc.els[i].spans, old_len, h.start, base);
+                crate::canvas::rich::splice(&mut self.doc.els[i].spans, old_len, h.start..h.end, with.len(), fmt);
+            }
             self.doc.els[i].set_part_text(h.part, t);
         }
         self.commit(cx);
@@ -227,7 +233,13 @@ impl BoardEditor {
         for h in hits.iter().rev() {
             if let Some(i) = self.doc.index(h.id).filter(|i| !self.doc.els[*i].locked) {
                 let mut t = self.doc.els[i].part_text(h.part).to_string();
+                let old_len = t.len();
                 t.replace_range(h.start..h.end, &with);
+                if h.part == Part::Main && !self.doc.els[i].spans.is_empty() {
+                    let base = crate::canvas::rich::Fmt { bold: self.doc.els[i].bold, deco: self.doc.els[i].deco, color: None };
+                    let fmt = crate::canvas::rich::fmt_at(&self.doc.els[i].spans, old_len, h.start, base);
+                    crate::canvas::rich::splice(&mut self.doc.els[i].spans, old_len, h.start..h.end, with.len(), fmt);
+                }
                 self.doc.els[i].set_part_text(h.part, t);
             }
         }

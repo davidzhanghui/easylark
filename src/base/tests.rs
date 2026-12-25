@@ -952,7 +952,7 @@ fn append_import_and_xlsx_roundtrip() {
     let path = std::env::temp_dir().join(format!("stonebrook-x-{}.xlsx", std::process::id()));
     let v = b.table(&tid).unwrap().views.values().next().unwrap().clone();
     io::export_xlsx(&b, &[(tid.clone(), v)], path.to_str().unwrap()).unwrap();
-    let sheets = io::read_xlsx_sheets(path.to_str().unwrap());
+    let sheets = io::read_xlsx_sheets(path.to_str().unwrap()).unwrap().sheets;
     let _ = std::fs::remove_file(&path);
     assert_eq!(sheets.len(), 1);
     let (_, rows) = &sheets[0];

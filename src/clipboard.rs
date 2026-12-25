@@ -7,9 +7,12 @@ use objc2_foundation::{NSArray, NSData, NSString};
 
 /// 石渠内部格式：块的 JSON，粘贴回石渠时 100% 无损。
 const STONEBROOK_TYPE: &str = "com.shulan.easylark.blocks";
+/// 画板内部格式：元素 JSON，写入系统剪贴板并清除旧内容，避免内部缓存与外部文字/图片双向遮蔽。
+const BOARD_TYPE: &str = "com.shulan.easylark.board";
 
 pub struct ClipboardContent {
     pub stonebrook: Option<String>,
+    pub board: Option<String>,
     pub html: Option<String>,
     pub text: Option<String>,
     /// (字节, 扩展名)
@@ -31,6 +34,7 @@ fn data_for(pb: &NSPasteboard, ty: &NSPasteboardType) -> Option<Vec<u8>> {
 pub fn read() -> ClipboardContent {
     let pb = pasteboard();
     let custom = NSString::from_str(STONEBROOK_TYPE);
+    let board_ty = NSString::from_str(BOARD_TYPE);
     let (html, text, png, tiff) = unsafe {
         (
             string_for(&pb, NSPasteboardTypeHTML),
@@ -48,7 +52,7 @@ pub fn read() -> ClipboardContent {
             Some((out.into_inner(), "png"))
         })
     });
-    ClipboardContent { stonebrook: string_for(&pb, &custom), html, text, image }
+    ClipboardContent { stonebrook: string_for(&pb, &custom), board: string_for(&pb, &board_ty), html, text, image }
 }
 
 pub fn write(text: &str, html: Option<&str>, stonebrook_json: Option<&str>) {
@@ -71,6 +75,25 @@ pub fn write(text: &str, html: Option<&str>, stonebrook_json: Option<&str>) {
         }
         if let Some(j) = stonebrook_json {
             pb.setString_forType(&NSString::from_str(j), &custom);
+        }
+    }
+}
+
+/// 写入画板元素 JSON（始终清空系统剪贴板旧图片/文字，即使选中元素不含文字也能正确覆盖）。
+pub fn write_board(text: &str, board_json: &str) {
+    let pb = pasteboard();
+    pb.clearContents();
+    let board_ty = NSString::from_str(BOARD_TYPE);
+    unsafe {
+        let mut types: Vec<&NSPasteboardType> = vec![&board_ty];
+        if !text.is_empty() {
+            types.push(NSPasteboardTypeString);
+        }
+        let arr = NSArray::from_slice(&types);
+        pb.declareTypes_owner(&arr, None);
+        pb.setString_forType(&NSString::from_str(board_json), &board_ty);
+        if !text.is_empty() {
+            pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString);
         }
     }
 }

@@ -149,7 +149,7 @@ fn strip_machine_local_kv(db_path: &Path) -> Result<()> {
     let has_kv: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv')", [], |r| r.get(0))?;
     if has_kv {
         conn.execute(
-            "DELETE FROM kv WHERE k IN ('pending_update', 'auto_install_update', 'skipped_version', 'update_checked', 'update_retry_at', 'update_failures')",
+            "DELETE FROM kv WHERE k IN ('pending_update', 'auto_install_update', 'skipped_version', 'update_checked', 'update_retry_at', 'update_failures', 'css_theme')",
             [],
         )?;
     }

@@ -53,6 +53,28 @@ pub fn resolve(s: &str) -> String {
     resolve_with(s, &dir_prefix()).unwrap_or_else(|| s.to_string())
 }
 
+/// 校验路径规范化后严格位于当前 `assets/` 目录内（防止 `..` 穿越与符号链接逃逸）。
+pub fn is_in_assets(path: &Path) -> bool {
+    let Ok(assets) = dir().canonicalize() else { return false };
+    let Ok(canon) = path.canonicalize() else { return false };
+    canon != assets && canon.starts_with(&assets)
+}
+
+/// 校验路径是否为 `assets/` 内安全可扩展的 HTML 文件。
+pub fn is_safe_html_asset(path: &Path) -> bool {
+    is_in_assets(path) && path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "html" | "htm"))
+}
+
+/// 拦截可能直接执行代码或触发 LaunchServices 风险的本地可执行/脚本扩展名。
+pub fn is_dangerous_executable(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "app" | "command" | "terminal" | "inetloc" | "webloc" | "workflow" | "scpt" | "applescript" | "pkg" | "dmg" | "sh" | "tool" | "action"
+        )
+    })
+}
+
 fn resolve_with(s: &str, prefix: &str) -> Option<String> {
     s.strip_prefix(REF_PREFIX).filter(|rel| !has_parent_dir(rel)).map(|rel| format!("{prefix}{rel}"))
 }
@@ -343,5 +365,39 @@ mod tests {
         assert_eq!(trim_cache(&dir, 250), 1);
         assert!(!dir.join("old").exists() && dir.join("new").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_in_assets_blocks_traversal_and_symlinks() {
+        let _env = crate::store::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old = std::env::var_os(crate::store::DATA_DIR_ENV);
+        let root = std::env::temp_dir().join(format!("sb-asset-guard-{}", crate::store::new_uuid()));
+        std::env::set_var(crate::store::DATA_DIR_ENV, &root);
+        let a_dir = dir();
+        std::fs::create_dir_all(a_dir.join("sub")).unwrap();
+        let good = a_dir.join("sub/page.html");
+        std::fs::write(&good, "<p>ok</p>").unwrap();
+        let outside = root.join("secret.html");
+        std::fs::write(&outside, "secret").unwrap();
+        assert!(is_in_assets(&good));
+        assert!(is_safe_html_asset(&good));
+        assert!(!is_in_assets(&a_dir));
+        assert!(!is_in_assets(&outside));
+        assert!(!is_in_assets(&a_dir.join("../secret.html")));
+        #[cfg(unix)]
+        {
+            let link = a_dir.join("evil.html");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(!is_in_assets(&link));
+            assert!(!is_safe_html_asset(&link));
+        }
+        assert!(is_dangerous_executable(Path::new("/Applications/Foo.app")));
+        assert!(is_dangerous_executable(Path::new("run.terminal")));
+        assert!(!is_dangerous_executable(&good));
+        match old {
+            Some(v) => std::env::set_var(crate::store::DATA_DIR_ENV, v),
+            None => std::env::remove_var(crate::store::DATA_DIR_ENV),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

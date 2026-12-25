@@ -149,18 +149,21 @@ async fn run_queue(cx: &mut AsyncApp) {
     }
 }
 
-async fn render_batch(cx: &AsyncApp, batch: Vec<Job>) {
-    let dir = katex_dir();
-    // 一个批次内统一明暗主题（同一时刻界面只有一种主题）
-    let dark = batch[0].dark;
+/// 将 JSON 安全嵌入 `<script>` 标签，防止 `</script>` 或行分隔符逃逸。
+fn safe_script_json(v: &serde_json::Value) -> String {
+    v.to_string().replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029")
+}
+
+fn build_batch_html(batch: &[Job], dark: bool) -> String {
     let color = if dark { "#e3e4e6" } else { "#1f2329" };
     let items: Vec<serde_json::Value> = batch.iter().map(|j| serde_json::json!({ "src": j.latex, "display": j.display })).collect();
+    let items_json = safe_script_json(&serde_json::Value::Array(items));
     let spans: String = (0..batch.len()).map(|i| format!("<div class=\"row\"><span class=\"m\" id=\"m{i}\"></span></div>")).collect();
-    let html = format!(
-        r#"<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="katex.min.css"><script src="katex.min.js"></script>
+    format!(
+        r#"<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:;"><link rel="stylesheet" href="katex.min.css"><script src="katex.min.js"></script>
 <style>html,body{{margin:0;background:transparent;color:{color};font-size:15px}}body{{padding:6px}}.row{{margin:0 0 10px 0}}.m{{display:inline-block;padding:1px 2px}}.katex{{font-size:1.12em}}.katex-display{{margin:0}}.katex-display>.katex{{font-size:1.25em}}</style>
 </head><body>{spans}<script>
-var items = {items};
+var items = {items_json};
 window.__errs = [];
 items.forEach(function(it, i) {{
   var el = document.getElementById('m' + i);
@@ -176,9 +179,14 @@ window.__rects = function() {{
 }};
 window.__extra = function() {{ return JSON.stringify(window.__errs); }};
 document.fonts.ready.then(function() {{ window.__done = true; }});
-</script></body></html>"#,
-        items = serde_json::Value::Array(items)
-    );
+</script></body></html>"#
+    )
+}
+
+async fn render_batch(cx: &AsyncApp, batch: Vec<Job>) {
+    let dir = katex_dir();
+    // 一个批次内统一明暗主题（同一时刻界面只有一种主题）
+    let html = build_batch_html(&batch, batch[0].dark);
     let (snaps, extra) = webview::render_elements(cx, &html, &dir, batch.len(), 1400., Some("window.__extra()")).await;
     let errs: Vec<Option<String>> = extra.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
     let cache = webview::cache_dir();
@@ -197,7 +205,6 @@ document.fonts.ready.then(function() {{ window.__done = true; }});
             }
             (None, None) => MathState::Error("渲染失败".into()),
         };
-        let _ = dark;
         CACHE.with(|c| c.borrow_mut().map.insert(job.key.clone(), state));
     }
 }
@@ -214,4 +221,17 @@ pub fn cached_path(latex: &str, display: bool) -> Option<PathBuf> {
     let dir = webview::cache_dir();
     let png = dir.join(format!("math-{key}.png"));
     png.exists().then_some(png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_html_escapes_script_breakout_and_sets_csp() {
+        let html = build_batch_html(&[Job { latex: "</script><img src=x onerror=alert(1)>".into(), display: true, key: "k".into(), dark: false }], false);
+        assert!(html.contains("Content-Security-Policy"));
+        assert!(!html.contains("</script><img"));
+        assert!(html.contains("\\u003c/script\\u003e"));
+    }
 }

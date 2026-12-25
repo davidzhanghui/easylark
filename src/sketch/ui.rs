@@ -650,7 +650,7 @@ impl SketchEditor {
         Some(k)
     }
 
-    pub(super) fn render_props(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_props(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.editing.as_ref().is_some_and(|e| e.frame_name) {
             return None;
         }
@@ -688,7 +688,7 @@ impl SketchEditor {
         let sa = arrow_el.map(|e| e.arrowhead(true).map(|s| s.to_string())).unwrap_or(cur.start_arrow.clone());
         let ea = arrow_el.map(|e| e.arrowhead(false).map(|s| s.to_string())).unwrap_or(cur.end_arrow.clone());
 
-        let title = |s: &'static str| div().mt(px(8.)).mb(px(5.)).text_size(px(12.5)).text_color(t.text).child(s);
+        let title = |s: &'static str| div().mt(px(6.)).mb(px(4.)).text_size(px(12.5)).text_color(t.text).child(s);
         let btn_bg = if t.dark { hsla(0., 0., 1., 0.06) } else { hsla(240. / 360., 0.1, 0.96, 1.) };
         let ibtn = move |id: SharedString, ic: &'static str, on: bool, tip: &'static str| {
             div()
@@ -1009,7 +1009,8 @@ impl SketchEditor {
                     }),
             );
         }
-        Some(p.id("sk-props").max_h(px(700.)).overflow_y_scroll().into_any_element())
+        let max_h = (f32::from(window.viewport_size().height) - 134.).max(240.);
+        Some(p.id("sk-props").max_h(px(max_h)).overflow_y_scroll().into_any_element())
     }
 
     /// 一行：5 个常用色 + 分隔 + 当前色（点开颜色选择器）

@@ -430,8 +430,9 @@ impl SheetEditor {
                     o.check = Some(on);
                     text.clear();
                 }
-                Rule::List { opts, multi, colored, .. } => {
-                    let vals = if *multi {
+                Rule::List { .. } => {
+                    let (opts, multi, colored) = self.list_opts(r, c).unwrap_or_default();
+                    let vals = if multi {
                         super::ext::split_multi(text)
                     } else if text.is_empty() {
                         vec![]
@@ -442,7 +443,7 @@ impl SheetEditor {
                         .into_iter()
                         .map(|v| {
                             let (bg, fg) = match opts.iter().find(|o| o.text == v) {
-                                Some(op) if *colored => op.colors(),
+                                Some(op) if colored => op.colors(),
                                 _ => (0xdee0e3, 0x1f2329),
                             };
                             let (bg, fg): (Hsla, Hsla) = (rgb(bg).into(), rgb(fg).into());

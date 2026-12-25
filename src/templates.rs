@@ -78,6 +78,36 @@ pub fn fill_vars(s: &str, title: &str) -> String {
         .replace("{{标题}}", title)
 }
 
+/// 在 `RichText` 内部原地替换模板变量占位符，同步维护富文本样式分段与 UTF-8 字符边界。
+fn fill_vars_rich(rt: &mut RichText, title: &str) {
+    let now = Local::now();
+    let monday = now.date_naive() - chrono::Duration::days(now.weekday().num_days_from_monday() as i64);
+    let week = format!("{}-{:02}-{:02} ~ {}", monday.year(), monday.month(), monday.day(), (monday + chrono::Duration::days(6)).format("%m-%d"));
+    let today = now.format("%Y-%m-%d").to_string();
+    let time = now.format("%H:%M").to_string();
+    let year = now.year().to_string();
+    let month = now.month().to_string();
+    let vars = [
+        ("{{今天}}", today.as_str()),
+        ("{{本周}}", week.as_str()),
+        ("{{时间}}", time.as_str()),
+        ("{{年}}", year.as_str()),
+        ("{{月}}", month.as_str()),
+        ("{{标题}}", title),
+    ];
+    for (pat, val) in vars {
+        let mut search_from = 0usize;
+        while let Some(rel) = rt.text.get(search_from..).and_then(|s| s.find(pat)) {
+            let start = search_from + rel;
+            let end = start + pat.len();
+            let marks = rt.marks_at(start);
+            rt.delete(start..end);
+            rt.insert(start, val, marks);
+            search_from = start + val.len();
+        }
+    }
+}
+
 /// 内置模板 → (标题, 正文块)。Markdown 第一行 `# xxx` 作为标题。
 pub fn builtin_blocks(t: &Builtin, cur_title: &str) -> (String, Vec<Block>) {
     let md = fill_vars(t.md, cur_title);
@@ -99,9 +129,17 @@ pub fn builtin_blocks(t: &Builtin, cur_title: &str) -> (String, Vec<Block>) {
 }
 
 /// 用户模板（存的是整篇文档 JSON，块 0 为标题）→ (标题, 正文块)。
+/// 先结构化反序列化再逐槽位替换变量，避免标题含 `"`/`\`/`\n` 破坏 JSON 或变长替换破坏富文本 `spans`。
 pub fn user_blocks(json: &str, cur_title: &str) -> (String, Vec<Block>) {
-    let filled = fill_vars(json, cur_title);
-    let mut blocks = crate::model::blocks_from_json(&filled).unwrap_or_default();
+    let mut blocks = crate::model::blocks_from_json(json).unwrap_or_default();
+    for b in &mut blocks {
+        b.sync = None;
+        for si in 0..b.slot_count() {
+            if let Some(rt) = b.slot_mut(si) {
+                fill_vars_rich(rt, cur_title);
+            }
+        }
+    }
     let title = if blocks.first().is_some_and(|b| matches!(b.kind, BlockKind::Title)) { blocks.remove(0).text.text } else { String::new() };
     (title, blocks)
 }
@@ -113,4 +151,25 @@ pub fn to_doc(title: String, mut blocks: Vec<Block>) -> DocContent {
     let mut all = vec![Arc::new(Block::new(BlockKind::Title, RichText::plain(title)))];
     all.extend(blocks.into_iter().map(Arc::new));
     DocContent { blocks: all }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_blocks_handles_quotes_backslashes_and_rich_spans() {
+        let title_blk = Block::new(BlockKind::Title, RichText::plain("周报 {{标题}}"));
+        let mut body = RichText::plain("前缀 {{标题}} 后缀 {{本周}}");
+        let pat_start = body.text.find("{{标题}}").unwrap();
+        body.update_marks(pat_start..pat_start + "{{标题}}".len(), |m| m.bold = true);
+        let body_blk = Block::new(BlockKind::Text, body);
+        let json = crate::model::blocks_to_json(&[title_blk, body_blk]);
+        let (title, blocks) = user_blocks(&json, "a\"b\\c\nd");
+        assert_eq!(title, "周报 a\"b\\c\nd");
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].text.text.contains("a\"b\\c\nd"));
+        let sum: usize = blocks[0].text.spans.iter().map(|s| s.len).sum();
+        assert_eq!(sum, blocks[0].text.text.len());
+    }
 }

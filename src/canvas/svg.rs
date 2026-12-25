@@ -298,7 +298,7 @@ fn shape_svg(out: &mut String, s: &ShapeItem, rough: bool) {
         } else {
             a.center().y
         };
-        let segs = super::rich::resolve(&s.spans, s.text.len(), super::Fmt { bold: s.bold, deco: s.deco, color: None });
+        let segs = super::rich::resolve_str(&s.spans, &s.text, super::Fmt { bold: s.bold, deco: s.deco, color: None });
         rich_text_el(out, &s.text, &lines, &segs, x, cy, s.font_size, s.text_color, anchor);
     }
     for (c, t) in super::geom::compartments(s.kind, r).into_iter().zip(&s.rows) {

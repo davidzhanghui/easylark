@@ -1237,10 +1237,17 @@ impl Base {
 
     /// `merge` 相同且间隔很短的连续提交合并成一步撤销（连续打字）。
     pub fn commit_merge(&mut self, merge: Option<&str>) {
+        self.commit_merge_ex(merge, true);
+    }
+
+    /// 同 `commit_merge`，可按需延后执行自动化（例如详情输入框打字期间暂缓，失焦/回车再触发）。
+    pub fn commit_merge_ex(&mut self, merge: Option<&str>, run_auto: bool) {
         let t0 = std::time::Instant::now();
         self.finish_order();
-        self.run_automations();
-        self.finish_order();
+        if run_auto {
+            self.run_automations();
+            self.finish_order();
+        }
         self.rebalance();
         let changes = coalesce(std::mem::take(&mut self.pending));
         if changes.is_empty() {
@@ -1398,11 +1405,18 @@ impl Base {
 
     fn write(&self, changes: &[Change], after: bool) {
         if self.persist {
-            super::db::write(&self.id, changes, after);
+            let meta = self.meta_bytes().map_err(|e| e.to_string());
+            let on_saved = crate::objects::bump_base_version(&self.id).map(|(ver, acked)| {
+                Box::new(move || {
+                    acked.fetch_max(ver, std::sync::atomic::Ordering::Release);
+                }) as Box<dyn FnOnce() + Send>
+            });
+            super::db::write_atomic(&self.id, changes, after, Some(meta), on_saved);
         }
     }
 
-    /// 首次创建 / 复制后整库写入。
+    /// 首次创建 / 复制后整库原子写入（包含 `objects` 元数据与全部 `base_*` 行）。
+    #[cfg(test)]
     pub fn save_all(&self) {
         if !self.persist {
             return;
@@ -1420,7 +1434,57 @@ impl Base {
                 changes.push(Change::View(t.meta.id.clone(), v.id.clone(), None, Some(v.clone())));
             }
         }
-        super::db::write(&self.id, &changes, true);
+        let meta = self.meta_bytes().map_err(|e| e.to_string());
+        super::db::write_atomic(&self.id, &changes, true, Some(meta), None);
+    }
+
+    /// 带确认回执的整库原子写入（用于 `objects` 新建/复制多维表格）。
+    pub(crate) fn save_all_with_ack(&self, ver: u64, acked: std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        if !self.persist {
+            acked.fetch_max(ver, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        let mut changes = vec![];
+        for t in self.tables.values() {
+            changes.push(Change::Table(t.meta.id.clone(), None, Some(t.meta.clone())));
+            for f in t.fields.values() {
+                changes.push(Change::Field(t.meta.id.clone(), f.id.clone(), None, Some(f.clone())));
+            }
+            for r in t.records.values() {
+                changes.push(Change::Record(t.meta.id.clone(), r.id.clone(), None, Some(r.clone())));
+            }
+            for v in t.views.values() {
+                changes.push(Change::View(t.meta.id.clone(), v.id.clone(), None, Some(v.clone())));
+            }
+        }
+        let meta = self.meta_bytes().map_err(|e| e.to_string());
+        super::db::write_atomic(
+            &self.id,
+            &changes,
+            true,
+            Some(meta),
+            Some(Box::new(move || {
+                acked.fetch_max(ver, std::sync::atomic::Ordering::Release);
+            })),
+        );
+    }
+
+    /// 仅重试保存元数据（供 `objects::retry_unsaved` 使用）。
+    pub(crate) fn save_meta_with_ack(&self, ver: u64, acked: std::sync::Arc<std::sync::atomic::AtomicU64>) {
+        if !self.persist {
+            acked.fetch_max(ver, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        let meta = self.meta_bytes().map_err(|e| e.to_string());
+        super::db::write_atomic(
+            &self.id,
+            &[],
+            true,
+            Some(meta),
+            Some(Box::new(move || {
+                acked.fetch_max(ver, std::sync::atomic::Ordering::Release);
+            })),
+        );
     }
 
     /// 深拷贝成一个新的多维表格（id 不变的实体放在新 base_id 下即可）。
@@ -1495,12 +1559,19 @@ impl Base {
         if f.kind == FieldType::DuplexLink && !f.prop.back.is_empty() {
             let before: HashSet<String> = str_list(old.as_ref()).into_iter().collect();
             let after: HashSet<String> = str_list(Some(&v)).into_iter().collect();
+            let back_single = self.field(&f.prop.table, &f.prop.back).is_some_and(|bf| bf.prop.single);
+            let mut evicted: Vec<(String, String)> = Vec::new();
             for other in after.symmetric_difference(&before) {
                 let add = after.contains(other);
                 let Some(mut o) = self.record(&f.prop.table, other).cloned() else { continue };
                 let mut list = str_list(o.cells.get(&f.prop.back));
                 list.retain(|x| x != rid);
                 if add {
+                    if back_single {
+                        for old_rid in list.drain(..) {
+                            evicted.push((old_rid, other.clone()));
+                        }
+                    }
                     list.push(rid.into());
                 }
                 if list.is_empty() {
@@ -1510,6 +1581,19 @@ impl Base {
                 }
                 o.updated = now();
                 self.put_record(&f.prop.table, o);
+            }
+            // 对侧单条限制挤掉的旧关联记录：在同一步撤销内同步清除其正向关联
+            for (old_rid, other) in evicted {
+                let Some(mut old_rec) = self.record(tid, &old_rid).cloned() else { continue };
+                let mut fwd = str_list(old_rec.cells.get(fid));
+                fwd.retain(|x| x != &other);
+                if fwd.is_empty() {
+                    old_rec.cells.remove(fid);
+                } else {
+                    old_rec.cells.insert(fid.into(), Value::from(fwd));
+                }
+                old_rec.updated = now();
+                self.put_record(tid, old_rec);
             }
         }
     }
@@ -2130,5 +2214,41 @@ mod tests {
         b.set_cell(&t1, &r1, &f1.id, Value::from(Vec::<String>::new()));
         b.commit();
         assert!(super::str_list(b.record(&t2, &c1).unwrap().cells.get(&f2.id)).is_empty());
+    }
+
+    #[test]
+    fn duplex_link_opposite_single_evicts_old_forward_link_and_undoes_atomically() {
+        let mut b = base();
+        let t1 = b.meta.active.clone();
+        let t2 = b.add_table("负责人", ViewKind::Grid, 1);
+        let mut f1 = super::Field::new("负责人", FieldType::DuplexLink);
+        let mut f2 = super::Field::new("任务", FieldType::DuplexLink);
+        f1.prop.table = t2.clone();
+        f1.prop.back = f2.id.clone();
+        f2.prop.table = t1.clone();
+        f2.prop.back = f1.id.clone();
+        f2.prop.single = true;
+        b.put_field(&t1, f1.clone());
+        b.put_field(&t2, f2.clone());
+        b.commit();
+        let r1 = b.table(&t1).unwrap().order[0].clone();
+        let r2 = b.table(&t1).unwrap().order[1].clone();
+        let p1 = b.table(&t2).unwrap().order[0].clone();
+
+        b.set_cell(&t1, &r1, &f1.id, Value::from(vec![p1.clone()]));
+        b.commit();
+        assert_eq!(super::str_list(b.record(&t2, &p1).unwrap().cells.get(&f2.id)), vec![r1.clone()]);
+
+        // 另一条记录关联同一单选负责人：应挤出旧记录的正向链接，且一步撤销完整还原
+        b.set_cell(&t1, &r2, &f1.id, Value::from(vec![p1.clone()]));
+        b.commit();
+        assert!(super::str_list(b.record(&t1, &r1).unwrap().cells.get(&f1.id)).is_empty());
+        assert_eq!(super::str_list(b.record(&t1, &r2).unwrap().cells.get(&f1.id)), vec![p1.clone()]);
+        assert_eq!(super::str_list(b.record(&t2, &p1).unwrap().cells.get(&f2.id)), vec![r2.clone()]);
+
+        b.undo();
+        assert_eq!(super::str_list(b.record(&t1, &r1).unwrap().cells.get(&f1.id)), vec![p1.clone()]);
+        assert!(super::str_list(b.record(&t1, &r2).unwrap().cells.get(&f1.id)).is_empty());
+        assert_eq!(super::str_list(b.record(&t2, &p1).unwrap().cells.get(&f2.id)), vec![r1]);
     }
 }

@@ -391,6 +391,7 @@ impl BoardEditor {
             let cur = std::mem::replace(&mut self.doc, d);
             self.push_redo_doc(cur);
             self.sel.retain(|id| self.doc.get(*id).is_some());
+            self.cell_sel = None;
             self.commit(cx);
         }
     }
@@ -401,6 +402,7 @@ impl BoardEditor {
             let cur = std::mem::replace(&mut self.doc, d);
             self.push_undo_doc(cur);
             self.sel.retain(|id| self.doc.get(*id).is_some());
+            self.cell_sel = None;
             self.commit(cx);
         }
     }
@@ -509,12 +511,11 @@ impl BoardEditor {
     }
 
     pub(super) fn copy(&mut self, _: &BCopy, _: &mut Window, cx: &mut Context<Self>) {
-        self.clip = self.selection_with_children();
-        // 同时把文字放进系统剪贴板，方便粘到文档里
-        let text: Vec<String> =
-            self.clip.iter().flat_map(|e| e.parts().into_iter().map(|p| e.part_text(p).to_string()).collect::<Vec<_>>()).filter(|t| !t.is_empty()).collect();
-        if !text.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.join("\n")));
+        let els = self.selection_with_children();
+        if let Ok(json) = crate::assets::encode_string(&els) {
+            let text: Vec<String> =
+                els.iter().flat_map(|e| e.parts().into_iter().map(|p| e.part_text(p).to_string()).collect::<Vec<_>>()).filter(|t| !t.is_empty()).collect();
+            crate::clipboard::write_board(&text.join("\n"), &json);
         }
         self.close_overlays();
         cx.notify();
@@ -522,20 +523,22 @@ impl BoardEditor {
 
     pub(super) fn paste(&mut self, _: &BPaste, _: &mut Window, cx: &mut Context<Self>) {
         self.close_overlays();
-        // 剪贴板里有图片时粘贴图片
         let c = crate::clipboard::read();
+        // 1) 优先粘贴画板内部格式（跨画板无损，且不受外部文字/旧图片遮蔽）
+        if let Some(els) = c.board.as_deref().and_then(|j| crate::assets::decode::<Vec<El>>(j.as_bytes()).ok()) {
+            if !els.is_empty() {
+                self.paste_els(els, cx);
+                return;
+            }
+        }
+        // 2) 系统剪贴板里的图片
         if let Some((bytes, ext)) = c.image {
             if let Some(path) = crate::convert::save_image_bytes(&bytes, ext, &crate::store::data_dir().join("assets")) {
                 self.add_image(path, cx);
                 return;
             }
         }
-        if !self.clip.is_empty() {
-            let els = self.clip.clone();
-            self.paste_els(els, cx);
-            return;
-        }
-        // 外部文字：粘贴成文本框
+        // 3) 外部文字：粘贴成文本框
         if let Some(text) = c.text.filter(|t| !t.trim().is_empty()) {
             let at = self.to_world(self.canvas_bounds.center());
             self.snapshot();

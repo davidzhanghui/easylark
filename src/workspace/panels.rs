@@ -821,7 +821,7 @@ impl Workspace {
 
     /// 在默认文本编辑器里打开主题文件。
     fn open_theme_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
-        if std::process::Command::new("open").arg("-t").arg(path).spawn().is_err() {
+        if std::process::Command::new("/usr/bin/open").args(["-t", "--"]).arg(path).spawn().is_err() {
             cx.reveal_path(path);
         }
     }
@@ -1740,7 +1740,7 @@ impl Workspace {
         cx.spawn(async move |this: WeakEntity<Workspace>, cx: &mut AsyncApp| {
             let Ok(Ok(Some(path))) = rx.await else { return };
             this.update(cx, |this, cx| this.show_toast("正在生成 PDF…".into(), cx)).ok();
-            let ok = crate::webview::html_to_pdf(cx, &html, &crate::store::data_dir(), &path).await;
+            let ok = crate::webview::html_to_pdf(cx, &html, None, &path).await;
             this.update(cx, |this, cx| {
                 if ok {
                     this.show_toast(format!("已导出 PDF：{}", path.display()), cx);
@@ -1762,7 +1762,7 @@ impl Workspace {
             pdf_page(&e.content.title(), &e.content.blocks)
         };
         cx.spawn(async move |_: WeakEntity<Workspace>, cx: &mut AsyncApp| {
-            let ok = crate::webview::html_to_pdf(cx, &html, &crate::store::data_dir(), std::path::Path::new(&path)).await;
+            let ok = crate::webview::html_to_pdf(cx, &html, None, std::path::Path::new(&path)).await;
             eprintln!("pdf export: {ok}");
         })
         .detach();

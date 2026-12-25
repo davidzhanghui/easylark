@@ -124,7 +124,12 @@ pub(crate) fn file_view_el<V: FileViewHost>(
                     } else {
                         "文件不存在"
                     }))
-                    .child(primary_btn("fv-ext", "用其他应用打开", t).on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&p))))
+                    .child(primary_btn("fv-ext", "用其他应用打开", t).on_click(move |_, _, cx| {
+                        let path = std::path::Path::new(&p);
+                        if crate::assets::is_in_assets(path) && !crate::assets::is_dangerous_executable(path) {
+                            cx.open_with_system(path);
+                        }
+                    }))
                     .into_any_element()
             }
         }
@@ -188,7 +193,12 @@ pub(crate) fn file_view_el<V: FileViewHost>(
                         .child(div().text_size(px(14.)).whitespace_nowrap().overflow_hidden().text_ellipsis().child(name.to_string()))
                         .child(div().text_size(px(11.5)).text_color(t.text_muted).child(crate::convert::human_size(size))),
                 )
-                .child(head_btn("fv-open", "external", "用其他应用打开").on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&path2))))
+                .child(head_btn("fv-open", "external", "用其他应用打开").on_click(move |_, _, cx| {
+                    let path = std::path::Path::new(&path2);
+                    if crate::assets::is_in_assets(path) && !crate::assets::is_dangerous_executable(path) {
+                        cx.open_with_system(path);
+                    }
+                }))
                 .child(
                     head_btn("fv-dl", "download", "下载").border_1().border_color(t.border).on_click(cx.listener(move |this, _, _, cx| on_download(this, cx))),
                 ),
@@ -204,6 +214,9 @@ pub(crate) fn save_file_as<V: 'static>(
     cx: &mut Context<V>,
     done: impl FnOnce(&mut V, Option<std::path::PathBuf>, &mut Context<V>) + 'static,
 ) {
+    if !crate::assets::is_in_assets(std::path::Path::new(path)) {
+        return;
+    }
     let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
     let rx = cx.prompt_for_new_path(&dir, Some(name));
     let src = path.to_string();

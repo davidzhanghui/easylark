@@ -612,6 +612,7 @@ impl SketchEditor {
         let area = cx.new(|cx| TextArea::new(&text, "", style, cx));
         area.update(cx, |a, _| a.move_to_end());
         let tid = id.to_string();
+        let before = (!text.trim().is_empty()).then(|| self.doc.clone());
         let sub = cx.subscribe_in(&area, window, move |this, area, ev: &TextAreaEvent, window, cx| match ev {
             TextAreaEvent::Changed => {
                 let s = area.read(cx).text().to_string();
@@ -626,7 +627,7 @@ impl SketchEditor {
         });
         window.focus(&area.focus_handle(cx));
         self.sel = self.select_target(id).into_iter().collect();
-        self.editing = Some(Editing { id: id.to_string(), frame_name: false, area, _sub: sub });
+        self.editing = Some(Editing { id: id.to_string(), frame_name: false, before, area, _sub: sub });
         cx.notify();
     }
 
@@ -653,7 +654,7 @@ impl SketchEditor {
             }
         });
         window.focus(&area.focus_handle(cx));
-        self.editing = Some(Editing { id: id.to_string(), frame_name: true, area, _sub: sub });
+        self.editing = Some(Editing { id: id.to_string(), frame_name: true, before: None, area, _sub: sub });
         cx.notify();
     }
 
@@ -718,6 +719,17 @@ impl SketchEditor {
                 self.sel = [c].into_iter().collect();
             } else {
                 self.sel.remove(&ed.id);
+            }
+        }
+        if let Some(before) = ed.before {
+            let changed = before.elements.len() != self.doc.elements.len()
+                || before.elements.iter().zip(&self.doc.elements).any(|(a, b)| a.id != b.id || a.original_text() != b.original_text());
+            if changed {
+                self.undo.push_back(before);
+                if self.undo.len() > 200 {
+                    self.undo.pop_front();
+                }
+                self.redo.clear();
             }
         }
         self.commit(cx);

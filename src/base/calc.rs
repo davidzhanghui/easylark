@@ -1109,7 +1109,7 @@ fn cmp_key(a: &SortKey, b: &SortKey, desc: bool) -> Ordering {
         (SortKey::Empty, SortKey::Empty) => return Ordering::Equal,
         (SortKey::Empty, _) => return Ordering::Greater,
         (_, SortKey::Empty) => return Ordering::Less,
-        (SortKey::Num(x), SortKey::Num(y)) => x.partial_cmp(y).unwrap_or(Ordering::Equal),
+        (SortKey::Num(x), SortKey::Num(y)) => x.total_cmp(y),
         (SortKey::Text(x), SortKey::Text(y)) => x.cmp(y),
         (SortKey::Num(_), SortKey::Text(_)) => Ordering::Less,
         (SortKey::Text(_), SortKey::Num(_)) => Ordering::Greater,

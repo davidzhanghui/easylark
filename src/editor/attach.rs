@@ -214,8 +214,11 @@ fn code_html(name: &str, src: &str, dark: bool) -> String {
 
 /// Markdown / 文本生成一张带样式的预览网页（缓存在 cache 目录）；HTML 文件直接用原文件。
 fn preview_page(path: &str, name: &str, kind: Preview, dark: bool) -> Option<PathBuf> {
+    if !crate::assets::is_in_assets(Path::new(path)) {
+        return None;
+    }
     if kind == Preview::Html {
-        return Some(PathBuf::from(path));
+        return crate::assets::is_safe_html_asset(Path::new(path)).then(|| PathBuf::from(path));
     }
     if !matches!(kind, Preview::Markdown | Preview::Text) {
         return None;
@@ -273,7 +276,7 @@ pub(crate) enum StaticPreview {
 
 /// 生成文件的静态预览：图片原图；Markdown / 代码 / 文本 / HTML 渲染成整页快照；PDF / Office 用 Quick Look 首页。
 pub(crate) fn static_preview(path: &str, name: &str, width: f32, dark: bool, cx: &mut App) -> StaticPreview {
-    if !Path::new(path).exists() {
+    if !crate::assets::is_in_assets(Path::new(path)) || !Path::new(path).exists() {
         return StaticPreview::Unsupported;
     }
     if matches!(ext_of(name).as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg") {
@@ -281,7 +284,8 @@ pub(crate) fn static_preview(path: &str, name: &str, width: f32, dark: bool, cx:
     }
     match preview_kind(name) {
         k @ (Preview::Markdown | Preview::Text | Preview::Html) => {
-            match preview_page(path, name, k, dark).map(|p| crate::webview::request_file(&p, false, width, STATIC_MAX_H, cx)) {
+            let scripts = k == Preview::Html;
+            match preview_page(path, name, k, dark).map(|p| crate::webview::request_file(&p, false, scripts, width, STATIC_MAX_H, cx)) {
                 Some(crate::webview::SnapState::Ready { path, width, height }) => StaticPreview::Snap(path, width, height),
                 Some(crate::webview::SnapState::Pending) => StaticPreview::Pending,
                 _ => StaticPreview::Unsupported,
@@ -304,12 +308,13 @@ pub fn live_src(kind: &BlockKind, dark: bool) -> Option<crate::webview::LiveSrc>
 
 /// 文件的交互预览源（原生 WebView / QLPreviewView），文档与电子表格附件共用。
 pub(crate) fn file_live_src(path: &str, name: &str, dark: bool) -> Option<crate::webview::LiveSrc> {
-    if !Path::new(path).exists() {
+    if !crate::assets::is_in_assets(Path::new(path)) || !Path::new(path).exists() {
         return None;
     }
     match preview_kind(name) {
         k @ (Preview::Markdown | Preview::Text | Preview::Html) => {
-            preview_page(path, name, k, dark).map(|p| crate::webview::LiveSrc::File { path: p, network: false })
+            let scripts = k == Preview::Html;
+            preview_page(path, name, k, dark).map(|p| crate::webview::LiveSrc::File { path: p, network: false, scripts })
         }
         // PDF 用 WebKit 自带的阅读器：禁用 JS 并仅授予该单文件读权限
         Preview::Pdf => Some(crate::webview::LiveSrc::Pdf { path: path.into() }),
@@ -326,6 +331,9 @@ fn is_live_kind(kind: Preview) -> bool {
 
 /// webm 播放页：黑底 + 原生 video 控件，自动播放。返回 (页面, 允许读取的根目录)。
 fn video_page(path: &str) -> Option<(PathBuf, PathBuf)> {
+    if !crate::assets::is_in_assets(Path::new(path)) {
+        return None;
+    }
     // 页面与视频放进同一个独立目录，WebView 只获得这个目录的读权限
     // （原来取缓存目录与 assets 的共同上级，等于把整个数据目录、包括数据库都开放给了页面）。
     // 视频以硬链接放进来：不占额外空间；跨卷等硬链接失败时退回拷贝。
@@ -371,6 +379,9 @@ thread_local! {
 
 /// 系统 Quick Look 生成的首页缩略图：已缓存直接返回，否则后台生成。
 fn ql_thumb(path: &str, cx: &mut App) -> Thumb {
+    if !crate::assets::is_in_assets(Path::new(path)) {
+        return Thumb::Failed;
+    }
     let key = crate::webview::hash_key(&[path, &file_stamp(path), "ql"]);
     if let Some(t) = THUMBS.with(|m| m.borrow().get(&key).cloned()) {
         return t;
@@ -701,7 +712,12 @@ impl Editor {
                     .child(crate::i18n::tr("用其他应用打开"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some((path, _)) = this.attach_path(ix) {
-                            cx.open_with_system(Path::new(&path));
+                            let p = Path::new(&path);
+                            if crate::assets::is_in_assets(p) && !crate::assets::is_dangerous_executable(p) {
+                                cx.open_with_system(p);
+                            } else {
+                                cx.emit(EditorEvent::Toast("出于安全考虑，已阻止打开该文件".into()));
+                            }
                         }
                     })),
             )
@@ -718,6 +734,10 @@ impl Editor {
     /// 另存为：拷贝到用户选择的位置。
     pub(super) fn download_attachment(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some((path, name)) = self.attach_path(ix) else { return };
+        if !crate::assets::is_in_assets(Path::new(&path)) {
+            cx.emit(EditorEvent::Toast("出于安全考虑，已阻止访问资源目录以外的文件".into()));
+            return;
+        }
         let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
         let rx = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn(async move |this: WeakEntity<Editor>, cx: &mut AsyncApp| {
@@ -1071,7 +1091,8 @@ impl Editor {
                 Thumb::Failed => Err(None),
             }
         } else {
-            match preview_page(path, name, kind, t.dark).map(|p| crate::webview::request_file(&p, false, width, PREVIEW_MAX_H, cx)) {
+            let scripts = kind == Preview::Html;
+            match preview_page(path, name, kind, t.dark).map(|p| crate::webview::request_file(&p, false, scripts, width, PREVIEW_MAX_H, cx)) {
                 Some(crate::webview::SnapState::Ready { path, height, .. }) => Ok((path, height)),
                 Some(crate::webview::SnapState::Pending) => Err(Some("加载中…")),
                 _ => Err(None),

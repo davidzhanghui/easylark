@@ -2333,8 +2333,9 @@ impl Render for Editor {
         let live_html: Option<(u64, crate::webview::LiveSrc)> = full_live.or_else(|| {
             self.sess.html_live.and_then(|id| {
                 self.content.blocks.iter().find(|b| b.id == id).and_then(|b| match &b.kind {
-                    BlockKind::Html { file, network, .. } if !file.is_empty() => {
-                        Some((id, crate::webview::LiveSrc::File { path: file.into(), network: *network }))
+                    BlockKind::Html { file, network, .. } if !file.is_empty() && crate::assets::is_safe_html_asset(std::path::Path::new(file)) => {
+                        let effective_net = *network && crate::settings::network();
+                        Some((id, crate::webview::LiveSrc::File { path: file.into(), network: effective_net, scripts: true }))
                     }
                     BlockKind::File { .. } => super::attach::live_src(&b.kind, dark).map(|s| (id, s)),
                     BlockKind::Html { scripts, .. } => {

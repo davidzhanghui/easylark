@@ -63,10 +63,10 @@ pub fn confirm_dialog(title: &str, message: &str, ok_btn: &str, cancel_btn: &str
 pub fn fatal_dialog(title: &str, message: &str, data_dir: &std::path::Path) {
     let script =
         format!("display alert {} message {} as critical buttons {{\"打开数据目录\", \"退出\"}} default button \"退出\"", quote(title), quote(message));
-    let out = Command::new("osascript").arg("-e").arg(script).output();
+    let out = Command::new("/usr/bin/osascript").arg("-e").arg(script).output();
     if let Ok(o) = out {
         if String::from_utf8_lossy(&o.stdout).contains("打开数据目录") {
-            Command::new("open").arg(data_dir).spawn().ok();
+            Command::new("/usr/bin/open").arg("--").arg(data_dir).spawn().ok();
         }
     }
 }

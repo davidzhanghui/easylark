@@ -40,6 +40,9 @@ thread_local! {
 
 /// 旋转后的图片路径：0 次直接用原图；否则后台用 sips 生成，生成好之前返回 None。
 fn rotated_path(path: &str, rot: u8, cx: &mut App) -> Option<PathBuf> {
+    if !crate::assets::is_in_assets(Path::new(path)) {
+        return None;
+    }
     if rot == 0 {
         return Some(PathBuf::from(path));
     }

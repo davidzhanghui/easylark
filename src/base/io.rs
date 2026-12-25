@@ -4,29 +4,36 @@ use super::formula;
 use super::model::*;
 use serde_json::Value;
 
-/// 当前数据表当前视图的 (可见字段名, 每行文本)。
-fn active_grid(b: &Base, limit: usize) -> Option<(String, Vec<String>, Vec<Vec<String>>)> {
+/// 当前数据表当前视图的 (表名, 可见字段名, 每行文本, 总记录数)。
+fn active_grid(b: &Base, limit: usize) -> Option<(String, Vec<String>, Vec<Vec<String>>, usize)> {
     let t = b.table(&b.meta.active).or_else(|| b.table_list().into_iter().next())?;
     let tid = t.meta.id.clone();
     let v = t.views.get(&t.meta.active_view).or_else(|| t.meta.views.first().and_then(|v| t.views.get(v)))?;
     let fields = t.visible_fields(v);
     let names = fields.iter().filter_map(|f| t.fields.get(f).map(|x| x.name.clone())).collect();
-    let rows = b.view_records(&tid, v, "").iter().take(limit).map(|r| fields.iter().map(|f| b.text(&tid, r, f)).collect()).collect();
-    Some((t.meta.name.clone(), names, rows))
+    let all = b.view_records(&tid, v, "");
+    let total = all.len();
+    let rows = all.iter().take(limit).map(|r| fields.iter().map(|f| b.text(&tid, r, f)).collect()).collect();
+    Some((t.meta.name.clone(), names, rows, total))
 }
 
 pub fn to_markdown(b: &Base) -> String {
-    let Some((_, names, rows)) = active_grid(b, 500) else { return String::new() };
+    const LIMIT: usize = 500;
+    let Some((_, names, rows, total)) = active_grid(b, LIMIT) else { return String::new() };
     let esc = |s: &str| s.replace('|', "\\|").replace('\n', " ");
     let mut out = format!("| {} |\n|{}\n", names.iter().map(|n| esc(n)).collect::<Vec<_>>().join(" | "), " --- |".repeat(names.len()));
     for r in rows {
         out.push_str(&format!("| {} |\n", r.iter().map(|c| esc(c)).collect::<Vec<_>>().join(" | ")));
     }
+    if total > LIMIT {
+        out.push_str(&format!("\n> 注：当前视图共 {total} 条记录，此处展示前 {LIMIT} 条。\n"));
+    }
     out
 }
 
 pub fn to_html(b: &Base) -> String {
-    let Some((name, names, rows)) = active_grid(b, 2000) else { return String::new() };
+    const LIMIT: usize = 2000;
+    let Some((name, names, rows, total)) = active_grid(b, LIMIT) else { return String::new() };
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;");
     let mut out = format!("<table border=\"1\" style=\"border-collapse:collapse\"><caption>{}</caption><tr>", esc(&name));
     for n in names {
@@ -41,6 +48,9 @@ pub fn to_html(b: &Base) -> String {
         out.push_str("</tr>");
     }
     out.push_str("</table>");
+    if total > LIMIT {
+        out.push_str(&format!("<p class=\"export-note\" style=\"color:#646a73;font-size:12px\">注：当前视图共 {total} 条记录，此处展示前 {LIMIT} 条。</p>"));
+    }
     out
 }
 
@@ -270,25 +280,53 @@ pub fn append_rows(b: &mut Base, tid: &str, rows: Vec<Vec<String>>) -> usize {
     n
 }
 
-/// 读取 xlsx 的全部工作表：(工作表名, 二维文本)。
-pub fn read_xlsx_sheets(path: &str) -> Vec<(String, Vec<Vec<String>>)> {
-    let Ok(model) = ironcalc::import::load_from_xlsx(path, "en", "UTC", "en") else { return vec![] };
+/// 解析 xlsx 的结果（携带被安全上限截断的提示，绝不静默丢数）。
+pub struct XlsxImport {
+    pub sheets: Vec<(String, Vec<Vec<String>>)>,
+    pub truncated: Vec<String>,
+}
+
+const MAX_XLSX_ROWS: usize = 100_000;
+const MAX_XLSX_COLS: i32 = 500;
+
+/// 读取 xlsx 的全部工作表：边读边跳过空行，避免前部空行将稀疏数据挤出窗口；读取失败返回 `Err` 透传给用户。
+pub fn read_xlsx_sheets(path: &str) -> Result<XlsxImport, String> {
+    let model = ironcalc::import::load_from_xlsx(path, "en", "UTC", "en").map_err(|e| format!("{e:?}"))?;
     let user = ironcalc::base::UserModel::from_model(model);
     let names = user.get_model().workbook.get_worksheet_names();
-    let mut out = vec![];
+    let mut sheets = vec![];
+    let mut truncated = vec![];
     for (i, name) in names.into_iter().enumerate() {
         let Ok(ws) = user.get_model().workbook.worksheet(i as u32) else { continue };
         let dim = ws.dimension();
+        let col_limit = dim.max_column.min(MAX_XLSX_COLS);
         let mut rows = vec![];
-        for r in 1..=dim.max_row.min(20000) {
-            rows.push((1..=dim.max_column.min(300)).map(|c| user.get_formatted_cell_value(i as u32, r, c).unwrap_or_default()).collect::<Vec<String>>());
+        let mut skipped_rows = 0usize;
+        for r in 1..=dim.max_row {
+            let row: Vec<String> = (1..=col_limit).map(|c| user.get_formatted_cell_value(i as u32, r, c).unwrap_or_default()).collect();
+            if row.iter().any(|c| !c.trim().is_empty()) {
+                if rows.len() < MAX_XLSX_ROWS {
+                    rows.push(row);
+                } else {
+                    skipped_rows += 1;
+                }
+            }
         }
-        rows.retain(|r| r.iter().any(|c| !c.trim().is_empty()));
+        if skipped_rows > 0 || dim.max_column > MAX_XLSX_COLS {
+            let mut parts = vec![];
+            if skipped_rows > 0 {
+                parts.push(format!("省略 {skipped_rows} 行"));
+            }
+            if dim.max_column > MAX_XLSX_COLS {
+                parts.push(format!("省略 {} 列", dim.max_column - MAX_XLSX_COLS));
+            }
+            truncated.push(format!("「{name}」{}", parts.join("、")));
+        }
         if !rows.is_empty() {
-            out.push((name, rows));
+            sheets.push((name, rows));
         }
     }
-    out
+    Ok(XlsxImport { sheets, truncated })
 }
 
 /// 导出 xlsx：每个 (数据表, 视图) 一个工作表；数字、货币、进度、评分写成数字，其余写显示文本。
@@ -321,7 +359,9 @@ pub fn export_xlsx(b: &Base, sheets: &[(String, View)], path: &str) -> Result<()
                     _ => None,
                 };
                 match num {
-                    Some(n) if f.kind != FieldType::AutoNumber || f.prop.prefix.is_empty() => model.update_cell_with_number(sheet, row, col, n)?,
+                    Some(n) if n.is_finite() && (f.kind != FieldType::AutoNumber || f.prop.prefix.is_empty()) => {
+                        model.update_cell_with_number(sheet, row, col, n)?
+                    }
                     _ => {
                         let text = b.text(tid, rid, fid);
                         if !text.is_empty() {
@@ -360,5 +400,26 @@ mod tests {
         assert!(csv.contains("\"王,五\",35,2022/03/04,市场,是"));
         assert_eq!(csv_escape("=CMD()"), "'=CMD()");
         assert_eq!(csv_escape("+1,2"), "\"'+1,2\"");
+    }
+
+    #[test]
+    fn sku_column_stays_text_and_sparse_xlsx_preserves_row_20001() {
+        let rows = parse_csv("编号\nSKU-1-2\nSKU-3-4\nSKU-5-6\n");
+        let mut b = Base::new_default("t2", ViewKind::Grid);
+        b.persist = false;
+        let tid = import_rows(&mut b, "导入", rows).unwrap();
+        assert_eq!(b.table(&tid).unwrap().field_list()[0].kind, FieldType::Text);
+
+        let path = std::env::temp_dir().join(format!("sb-sparse-{}.xlsx", crate::store::new_uuid()));
+        let mut model = ironcalc::base::Model::new_empty("Sheet1", "en", "UTC", "en").unwrap();
+        model.update_cell_with_text(0, 1, 1, "col").unwrap();
+        model.update_cell_with_text(0, 20001, 1, "tail").unwrap();
+        ironcalc::export::save_to_xlsx(&model, path.to_str().unwrap()).unwrap();
+        let imp = read_xlsx_sheets(path.to_str().unwrap()).unwrap();
+        assert!(imp.truncated.is_empty());
+        assert_eq!(imp.sheets[0].1.len(), 2);
+        assert_eq!(imp.sheets[0].1[1][0], "tail");
+        assert!(read_xlsx_sheets("/nonexistent/does-not-exist.xlsx").is_err());
+        let _ = std::fs::remove_file(path);
     }
 }

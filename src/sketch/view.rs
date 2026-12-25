@@ -349,6 +349,8 @@ pub(super) struct Editing {
     pub id: String,
     /// 编辑的是框架名称
     pub frame_name: bool,
+    /// 编辑前的文档快照（用于撤销普通文字/绑定标签修改）
+    pub before: Option<SketchDoc>,
     pub area: Entity<TextArea>,
     pub _sub: Subscription,
 }
@@ -914,7 +916,7 @@ impl Overlay {
 }
 
 impl Render for SketchEditor {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let dark = t.dark;
         let doc = Arc::new(self.doc.clone());
@@ -1141,7 +1143,7 @@ impl Render for SketchEditor {
             .when(!self.view_mode, |d| d.child(self.render_toolbar(&t, cx)))
             .when(self.view_mode, |d| d.child(self.render_view_badge(&t, cx)))
             .child(self.render_topbar(&t, cx))
-            .when(!self.view_mode, |d| d.children(self.render_props(&t, cx)))
+            .when(!self.view_mode, |d| d.children(self.render_props(&t, window, cx)))
             .child(self.render_zoombar(&t, cx))
             .children(self.render_popover(&t, cx))
             .children(self.render_menu(&t, cx))

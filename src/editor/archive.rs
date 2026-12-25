@@ -41,6 +41,9 @@ thread_local! {
 }
 
 fn listing(path: &str, cx: &mut App) -> Listing {
+    if !crate::assets::is_in_assets(std::path::Path::new(path)) {
+        return Listing::Failed;
+    }
     let stamp = std::fs::metadata(path).ok().map(|m| format!("{}-{:?}", m.len(), m.modified().ok())).unwrap_or_default();
     let key = format!("{path}\u{0}{stamp}");
     if let Some(l) = LISTINGS.with(|m| m.borrow().get(&key).cloned()) {

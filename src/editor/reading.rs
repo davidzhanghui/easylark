@@ -48,6 +48,16 @@ impl Editor {
         cx.notify();
     }
 
+    /// 在会产生撤销栈、数据库或磁盘副作用的操作入口早退拦截只读/损坏保护状态。
+    pub(super) fn guard_writable(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.sess.read_only {
+            return true;
+        }
+        cx.emit(EditorEvent::Toast(self.read_only_hint().into()));
+        cx.notify();
+        false
+    }
+
     /// 阅读模式下有修改漏进来：回滚到快照并提示。返回 true 表示已拦截（调用方不再走保存流程）。
     pub(super) fn reject_read_only_edit(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.sess.read_only {
